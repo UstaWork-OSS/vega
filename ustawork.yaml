@@ -1,0 +1,23 @@
+# How UstaWork runs this application, in every environment (STARTER.md).
+version: 1
+
+app:
+  compose: docker-compose.yml
+  service: web
+  port: 3000
+  health: /api/health
+
+variables:
+  APP_URL: ${site.url}
+  POSTGRES_PASSWORD: ${generate}
+  APP_SECRET: ${generate}
+  TRUSTED_PROXY_HOPS: "1"
+  NODE_ENV: production
+
+# Run in web's image: migrate on every start and release, demo on previews.
+lifecycle:
+  migrate: {service: web, command: ["node", "scripts/migrate.mjs"]}
+  demo: {service: web, command: ["node", "scripts/demo.mjs"]}
+
+needs:
+  database: {kind: postgres, provider: compose, service: db}

@@ -1,0 +1,53 @@
+#admin .admin-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+#admin .admin-chart-svg {
+  width: 100%;
+  min-width: 420px;
+  height: 220px;
+  display: block;
+}
+
+#admin .admin-feed-list {
+  display: flex;
+  flex-direction: column;
+}
+
+#admin .admin-feed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1.5px dashed var(--color-border-strong);
+}
+
+#admin .admin-feed-row:last-child {
+  border-bottom: 0;
+}
+
+#admin .admin-feed-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#admin .admin-feed-title {
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+#admin .admin-feed-sub {
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+}
+
+#admin .admin-feed-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}

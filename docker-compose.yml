@@ -1,0 +1,37 @@
+# The application and its PostgreSQL database. UstaWork runs the lifecycle
+# commands of ustawork.yaml in web's image (migrate, then demo on previews),
+# so nothing here seeds data and no value here names the environment.
+services:
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      DATABASE_URL: postgres://app_runtime:${POSTGRES_PASSWORD:?}@db:5432/app
+      MIGRATION_DATABASE_URL: postgres://app:${POSTGRES_PASSWORD:?}@db:5432/app
+      APP_URL: ${APP_URL:?}
+      APP_SECRET: ${APP_SECRET:?}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      NODE_ENV: ${NODE_ENV:?}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: public.ecr.aws/l5b2e6x0/postgres:18-alpine@sha256:31351fcf189375de34eaf4b7c87fe06de5db5d3c8a00b85a7df6df6112572515
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --host=localhost --username=app --dbname=app"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  db_data: {}
