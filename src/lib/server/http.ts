@@ -1,6 +1,7 @@
 import type { ApiError } from '@/lib/contract';
 import { trustedProxyHops } from '@/lib/env';
 
+export { checkRateLimit as checkPublicRateLimit } from './rate-limit';
 export { safeRedirectPath } from './redirect';
 
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -103,39 +104,4 @@ export function getClientIp(request: Request, hopsOverride?: number): string {
     }
   }
   return 'unknown';
-}
-
-const publicRateBuckets = new Map<string, { count: number; resetAt: number }>();
-const MAX_PUBLIC_RATE_BUCKETS = 5000;
-
-export function checkPublicRateLimit(
-  bucketName: string,
-  key: string,
-  limit: number,
-  windowMs: number,
-): boolean {
-  const now = Date.now();
-  if (publicRateBuckets.size > MAX_PUBLIC_RATE_BUCKETS) {
-    for (const [bucketKey, entry] of publicRateBuckets) {
-      if (entry.resetAt <= now) publicRateBuckets.delete(bucketKey);
-    }
-    if (publicRateBuckets.size > MAX_PUBLIC_RATE_BUCKETS) {
-      publicRateBuckets.clear();
-    }
-  }
-  const fullKey = `${bucketName}:${key || 'unknown'}`;
-  const bucket = publicRateBuckets.get(fullKey);
-  if (bucket && bucket.resetAt > now) {
-    if (bucket.count >= limit) {
-      return false;
-    }
-    bucket.count += 1;
-    return true;
-  }
-  publicRateBuckets.set(fullKey, { count: 1, resetAt: now + windowMs });
-  return true;
-}
-
-export function resetPublicRateLimitsForTest(): void {
-  publicRateBuckets.clear();
 }

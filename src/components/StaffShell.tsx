@@ -1,8 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, type ReactNode } from 'react';
+import { usePathname } from 'next/navigation';
+import { useEffect, useState, type ReactNode } from 'react';
 import { StaffNavIcon } from '@/components/StaffNavIcon';
 import type { Locale, StaffUserDto } from '@/lib/contract';
 import { getDict } from '@/lib/copy';
@@ -17,13 +17,31 @@ interface StaffShellProps {
 
 export function StaffShell({ user, locale, onLocaleChange, children }: StaffShellProps) {
   const pathname = usePathname();
-  const router = useRouter();
+  // True after signing out and while a restored page checks its session.
+  const [concealed, setConcealed] = useState(false);
   const t = getDict(locale);
 
   useEffect(() => {
     // Keeps screen readers and Turkish capitals (i -> İ) right after a reload.
     document.documentElement.lang = locale;
   }, [locale]);
+
+  useEffect(() => {
+    // The back button can restore a page as it was, without asking the server.
+    function onPageShow(e: PageTransitionEvent) {
+      if (!e.persisted) return;
+      setConcealed(true);
+      vegaClient
+        .me()
+        .then((res) => {
+          if (res.user.id === user.id && res.user.role === user.role) setConcealed(false);
+          else window.location.reload();
+        })
+        .catch(() => window.location.replace(`/login?next=${encodeURIComponent(pathname)}`));
+    }
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [pathname, user.id, user.role]);
 
   const isAdmin = user.role === 'admin';
   const initials = user.name
@@ -34,12 +52,18 @@ export function StaffShell({ user, locale, onLocaleChange, children }: StaffShel
     .toUpperCase();
 
   async function handleSignOut() {
+    setConcealed(true);
     try {
       await vegaClient.logout();
-    } finally {
-      router.replace('/login');
-      router.refresh();
+    } catch {
+      // The sign-in page sends a session that is still open back to its start.
     }
+    // A full page load also drops every staff page the router kept in memory.
+    window.location.replace('/login');
+  }
+
+  if (concealed) {
+    return <main id="main" className="content" aria-busy="true" />;
   }
 
   return (

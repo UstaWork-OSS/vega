@@ -8,11 +8,10 @@ import {
   type StaffUserDto,
 } from '@/lib/contract';
 import { db } from '@/lib/db';
-import { DEMO_ROLES, demoCredentials } from '@/lib/demo';
 import { AdminServiceError, isPgCode, requireAdminInTx } from './admin';
 import { recordStaffAudit } from './audit';
-import { hashPassword, openSessionInTx, verifyPassword, type LoginResult } from './auth';
-import { isStaffSetupCode, isStaffSetupOpen } from './staff-setup';
+import { hashPassword, MAX_EMAIL_LENGTH, openSessionInTx, type LoginResult } from './auth';
+import { isStaffSetupCode, isStaffSetupConfigured, isStaffSetupOpen } from './staff-setup';
 
 // One lock for every first-owner setup: two at once wait for each other.
 const STAFF_SETUP_LOCK = 724_513_902;
@@ -44,7 +43,7 @@ function validateAccount(input: CreateKitchenAccountRequest) {
     throw new AdminServiceError(400, 'Name must be 1 to 120 characters', 'INVALID_NAME');
   }
   const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (email.length > MAX_EMAIL_LENGTH || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new AdminServiceError(400, 'A valid email is required', 'INVALID_EMAIL');
   }
   const password = typeof input.password === 'string' ? input.password : '';
@@ -69,6 +68,9 @@ export async function createFirstOwner(
   ipAddress: string,
   userAgent: string,
 ): Promise<LoginResult> {
+  if (!isStaffSetupConfigured()) {
+    throw new AdminServiceError(503, 'Owner setup is not available on this site', 'SETUP_UNAVAILABLE');
+  }
   if (!(await isStaffSetupOpen())) throw setupClosed();
   if (!isStaffSetupCode(input.setupCode)) {
     throw new AdminServiceError(403, 'The setup code is not correct', 'INVALID_SETUP_CODE');
@@ -145,31 +147,4 @@ export async function createKitchenAccount(
   } finally {
     client.release();
   }
-}
-
-// The last answer for each demo account, by its stored hash: hashing is slow
-// on purpose and the sign-in page is public.
-const demoHashChecks = new Map<string, { hash: string; matches: boolean }>();
-
-/**
- * True only when every demo account is in the database, active, and still has
- * its demo password, so the sign-in page never offers a login that fails.
- */
-export async function demoAccountsAvailable(): Promise<boolean> {
-  const accounts = DEMO_ROLES.map(demoCredentials);
-  const res = await db().query<{ email: string; role: StaffRole; password_hash: string }>(
-    `SELECT email, role, password_hash
-     FROM staff_users
-     WHERE active = TRUE AND email = ANY($1::text[])`,
-    [accounts.map((account) => account.email)],
-  );
-  return accounts.every((account) => {
-    const row = res.rows.find((r) => r.email === account.email && r.role === account.role);
-    if (!row) return false;
-    const known = demoHashChecks.get(account.email);
-    if (known?.hash === row.password_hash) return known.matches;
-    const matches = verifyPassword(account.password, row.password_hash);
-    demoHashChecks.set(account.email, { hash: row.password_hash, matches });
-    return matches;
-  });
 }

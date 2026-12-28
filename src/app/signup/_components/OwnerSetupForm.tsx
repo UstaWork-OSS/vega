@@ -49,7 +49,6 @@ export function OwnerSetupForm({ locale }: { locale: Locale }) {
           autoComplete="off"
           spellCheck={false}
           required
-          maxLength={100}
           aria-describedby="owner-setup-code-hint"
           value={setupCode}
           onChange={(e) => setSetupCode(e.target.value)}

@@ -4,6 +4,7 @@ import type { StaffRole, StaffUserDto } from '@/lib/contract';
 import { db } from '@/lib/db';
 import { appUrl } from '@/lib/env';
 import { jsonError } from './http';
+import { checkRateLimit } from './rate-limit';
 
 export const SESSION_COOKIE_NAME = 'vega_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -39,7 +40,7 @@ export function hashSessionToken(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
-function isSecureCookie(): boolean {
+export function isSecureCookie(): boolean {
   try {
     return appUrl().protocol === 'https:';
   } catch {
@@ -75,7 +76,7 @@ export function buildClearSessionCookieHeader(): string {
   return parts.join('; ');
 }
 
-function parseCookieHeader(header: string | null, name: string): string | null {
+export function parseCookieHeader(header: string | null, name: string): string | null {
   if (!header) return null;
   const pairs = header.split(';');
   for (const pair of pairs) {
@@ -151,35 +152,18 @@ export async function requireStaff(
   return { user };
 }
 
-// In-memory rate limiter for login attempts (per IP and per email)
-const RATE_WINDOW_MS = 15 * 60 * 1000;
-const MAX_ATTEMPTS_PER_IP = 30;
-const MAX_ATTEMPTS_PER_EMAIL = 10;
-const attemptBuckets = new Map<string, { count: number; resetAt: number }>();
+// Longer addresses do not exist, so one is never counted by name or stored.
+export const MAX_EMAIL_LENGTH = 254;
 
-export function checkLoginRateLimit(ip: string, email: string): boolean {
-  const now = Date.now();
-  const keys = [
-    { key: `ip:${ip || 'unknown'}`, limit: MAX_ATTEMPTS_PER_IP },
-    { key: `email:${email.toLowerCase()}`, limit: MAX_ATTEMPTS_PER_EMAIL },
-  ];
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 
-  for (const entry of keys) {
-    const bucket = attemptBuckets.get(entry.key);
-    if (bucket && bucket.resetAt > now) {
-      if (bucket.count >= entry.limit) {
-        return false;
-      }
-      bucket.count += 1;
-    } else {
-      attemptBuckets.set(entry.key, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    }
-  }
-  return true;
+/** Counts every sign-in request of an address, whatever its body holds. */
+export function checkLoginIpLimit(ip: string): boolean {
+  return checkRateLimit('login-ip', ip, 30, LOGIN_WINDOW_MS);
 }
 
-export function resetLoginRateLimitsForTest(): void {
-  attemptBuckets.clear();
+export function checkLoginEmailLimit(email: string): boolean {
+  return checkRateLimit('login-email', email.toLowerCase(), 10, LOGIN_WINDOW_MS);
 }
 
 export interface LoginResult {

@@ -6,6 +6,7 @@ import type {
   MenuCategoryDto,
   MenuItemDto,
   MenuModifierDto,
+  OpenTableVisitResponse,
   OrderDto,
   OrderItemDto,
   OrderStatus,
@@ -45,6 +46,7 @@ import {
   setTableOccupancyInTx,
   TABLE_OCCUPANCY_SQL,
 } from './table-status';
+import { issueVisitCodeInTx } from './visits';
 
 const VALID_DIETARY_TAGS: readonly DietaryTag[] = ['vegan', 'vegetarian', 'gluten_free', 'spicy'];
 const VALID_ALLERGENS: readonly AllergenCode[] = ['gluten', 'dairy', 'nuts', 'eggs', 'soy', 'sesame'];
@@ -842,8 +844,8 @@ function validateTableInput(input: UpsertTableRequest) {
   if (zone !== undefined && !VALID_ZONES.includes(zone)) {
     throw new AdminServiceError(400, 'Zone must be main_hall or garden', 'INVALID_ZONE');
   }
-  const occupancy = input.occupancy ?? undefined;
-  if (occupancy !== undefined && !isTableOccupancy(occupancy)) {
+  const chosen = input.occupancy ?? undefined;
+  if (chosen !== undefined && !isTableOccupancy(chosen)) {
     throw new AdminServiceError(
       400,
       'Occupancy must be available, occupied or bill_requested',
@@ -851,6 +853,9 @@ function validateTableInput(input: UpsertTableRequest) {
     );
   }
   const active = Boolean(input.active ?? true);
+  // A table that is switched off is always released in full, whatever status
+  // came with it: no old bill call or order may count for its next guests.
+  const occupancy: TableOccupancy | undefined = active ? chosen : 'available';
   return { code, labelEn, labelTr, seats: input.seats, zone, occupancy, active };
 }
 
@@ -938,6 +943,45 @@ export async function updateTable(
     if (isPgCode(err, '23505')) {
       throw new AdminServiceError(409, 'A table with this code already exists', 'DUPLICATE_TABLE_CODE');
     }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Opens the table for its guests, or keeps the open visit, and issues a new code. */
+export async function openTableVisit(id: number, actor: StaffUserDto): Promise<OpenTableVisitResponse> {
+  const client = await db().connect();
+  try {
+    await client.query('BEGIN');
+    await requireAdminInTx(client, actor);
+    if (!(await lockTableInTx(client, id))) {
+      throw new AdminServiceError(404, 'Table not found', 'TABLE_NOT_FOUND');
+    }
+    // Set by hand even when an order already makes the table occupied, so that
+    // cancelling that order cannot show a table with an open visit as free.
+    const res = await client.query<AdminTableRow>(
+      `UPDATE restaurant_tables AS t
+       SET manual_occupancy = COALESCE(t.manual_occupancy, 'occupied')
+       WHERE t.id = $1 AND t.active
+       RETURNING ${ADMIN_TABLE_COLUMNS}`,
+      [id],
+    );
+    if (res.rows.length === 0) {
+      throw new AdminServiceError(409, 'An inactive table cannot be opened', 'TABLE_INACTIVE');
+    }
+    const table = mapAdminTableRow(res.rows[0]);
+    const { visitId, opened, code, expiresAt } = await issueVisitCodeInTx(client, id);
+    // The code itself stays out of the audit trail.
+    await recordStaffAudit(client, actor, 'update', 'table', table.id, table.labelEn, {
+      tableCode: table.code,
+      visitId,
+      visit: opened ? 'opened' : 'code_replaced',
+    });
+    await client.query('COMMIT');
+    return { code, expiresAt, table };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();

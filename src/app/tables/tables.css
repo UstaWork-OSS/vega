@@ -3,6 +3,9 @@
 @media (max-width: 960px) { .tables-layout { grid-template-columns: minmax(0, 1fr); } }
 .tables-qr-box { display: flex; flex-direction: column; align-items: center; gap: var(--space-3); margin: var(--space-4) 0; padding: var(--space-5); background: var(--color-surface); border: 2px solid var(--color-text); border-radius: var(--radius-md); }
 .tables-qr-url { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700; color: var(--color-text-muted); word-break: break-all; text-align: center; }
+.tables-visit { display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-4); padding-bottom: var(--space-4); border-bottom: 1.5px dashed var(--color-border-strong); }
+.tables-visit-code { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-4); background: var(--color-highlight); color: var(--color-text); border-radius: var(--radius-md); text-align: center; }
+.tables-visit-code strong { font: 700 var(--text-2xl)/1.1 var(--font-mono); letter-spacing: 0.08em; overflow-wrap: anywhere; user-select: all; }
 .data-table tr.tables-row-active td { background: var(--color-surface-2); }
 
 .print-sheet { display: none; }

@@ -14,8 +14,10 @@ import type {
   MenuItemResponse,
   MenuResponse,
   OkResponse,
+  OpenTableVisitResponse,
   OrderDetailResponse,
   OrderResponse,
+  RedeemVisitCodeRequest,
   ResolveWaiterCallRequest,
   StaffMemberResponse,
   StaffSetupRequest,
@@ -25,6 +27,8 @@ import type {
   UpsertCategoryRequest,
   UpsertMenuItemRequest,
   UpsertTableRequest,
+  VisitGrantResponse,
+  VisitStatusResponse,
   WaiterCallResponse,
 } from './contract';
 
@@ -64,10 +68,40 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+/** The nextCursor of each kitchen board list; without one its first page is sent. */
+export interface KdsBoardCursors {
+  ordersAfter?: number | null;
+  callsAfter?: number | null;
+  recentAfter?: number | null;
+}
+
+function kdsBoardQuery(cursors: KdsBoardCursors): string {
+  const params = new URLSearchParams();
+  for (const name of ['ordersAfter', 'callsAfter', 'recentAfter'] as const) {
+    const cursor = cursors[name];
+    if (cursor) params.set(name, String(cursor));
+  }
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
 export const vegaClient = {
   getMenu(tableCode?: string): Promise<MenuResponse> {
     const qs = tableCode ? `?tableCode=${encodeURIComponent(tableCode)}` : '';
     return requestJson<MenuResponse>(`/api/menu${qs}`, { cache: 'no-store' });
+  },
+
+  getVisit(tableCode: string): Promise<VisitStatusResponse> {
+    return requestJson<VisitStatusResponse>(`/api/visits?tableCode=${encodeURIComponent(tableCode)}`, {
+      cache: 'no-store',
+    });
+  },
+
+  redeemVisitCode(body: RedeemVisitCodeRequest): Promise<VisitGrantResponse> {
+    return requestJson<VisitGrantResponse>('/api/visits', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   },
 
   createOrder(body: CreateOrderRequest): Promise<CreateOrderResponse> {
@@ -78,8 +112,9 @@ export const vegaClient = {
   },
 
   getOrder(id: number, token: string): Promise<OrderDetailResponse> {
-    return requestJson<OrderDetailResponse>(`/api/orders/${id}?token=${encodeURIComponent(token)}`, {
+    return requestJson<OrderDetailResponse>(`/api/orders/${id}`, {
       cache: 'no-store',
+      headers: { 'X-Order-Token': token },
     });
   },
 
@@ -119,8 +154,8 @@ export const vegaClient = {
     return requestJson<AuthUserResponse>('/api/auth/me', { cache: 'no-store' });
   },
 
-  getKdsBoard(): Promise<KdsBoardResponse> {
-    return requestJson<KdsBoardResponse>('/api/kds/orders', { cache: 'no-store' });
+  getKdsBoard(cursors: KdsBoardCursors = {}): Promise<KdsBoardResponse> {
+    return requestJson<KdsBoardResponse>(`/api/kds/orders${kdsBoardQuery(cursors)}`, { cache: 'no-store' });
   },
 
   updateOrderStatus(id: number, body: UpdateOrderStatusRequest): Promise<OrderResponse> {
@@ -201,6 +236,10 @@ export const vegaClient = {
       method: 'PATCH',
       body: JSON.stringify(body),
     });
+  },
+
+  openTableVisit(id: number): Promise<OpenTableVisitResponse> {
+    return requestJson<OpenTableVisitResponse>(`/api/admin/tables/${id}/visit`, { method: 'POST' });
   },
 
   deleteTable(id: number): Promise<OkResponse> {

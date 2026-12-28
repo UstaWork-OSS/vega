@@ -6,17 +6,14 @@ import { useEffect, useState, type FormEvent } from 'react';
 import type { Locale } from '@/lib/contract';
 import { getDict } from '@/lib/copy';
 import { readClientLocale, writeClientLocale } from '@/lib/i18n';
-import { DEMO_ROLES, demoCredentials } from '@/lib/demo';
 import { staffLandingPath } from '@/lib/safe-redirect';
 import { ApiClientError, vegaClient } from '@/lib/vega-client';
 
 interface LoginClientProps {
   nextPath: string | null;
-  /** Only where the demo accounts exist, so a live site never offers them. */
-  showDemoAccounts: boolean;
 }
 
-export function LoginClient({ nextPath, showDemoAccounts }: LoginClientProps) {
+export function LoginClient({ nextPath }: LoginClientProps) {
   const router = useRouter();
   const [locale, setLocale] = useState<Locale>('en');
   const [email, setEmail] = useState('');
@@ -39,13 +36,6 @@ export function LoginClient({ nextPath, showDemoAccounts }: LoginClientProps) {
     writeClientLocale(next);
   }
 
-  function fillDemoAccount(role: (typeof DEMO_ROLES)[number]) {
-    const account = demoCredentials(role);
-    setEmail(account.email);
-    setPassword(account.password);
-    setError(null);
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
@@ -62,6 +52,8 @@ export function LoginClient({ nextPath, showDemoAccounts }: LoginClientProps) {
           setError(current.login.rateLimited);
         } else if (err.status === 401 || err.code === 'INVALID_CREDENTIALS') {
           setError(current.login.invalidCredentials);
+        } else if (err.code === 'INVALID_EMAIL') {
+          setError(current.staffErrors.INVALID_EMAIL);
         } else {
           setError(current.login.failed);
         }
@@ -149,35 +141,6 @@ export function LoginClient({ nextPath, showDemoAccounts }: LoginClientProps) {
               {submitting ? t.login.submitting : t.login.submit}
             </button>
           </form>
-
-          {showDemoAccounts ? (
-            <div className="callout" style={{ flexDirection: 'column', gap: 'var(--space-2)' }}>
-              <span className="eyebrow">{t.login.demoHintTitle}</span>
-              <span className="mono small" style={{ wordBreak: 'break-word' }}>
-                {t.login.demoAdmin}
-              </span>
-              <span className="mono small" style={{ wordBreak: 'break-word' }}>
-                {t.login.demoKitchen}
-              </span>
-              <div className="cluster" style={{ '--gap': 'var(--space-2)' } as React.CSSProperties}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => fillDemoAccount('admin')}
-                >
-                  {t.login.demoAdminUse}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => fillDemoAccount('kitchen')}
-                >
-                  {t.login.demoKitchenUse}
-                </button>
-              </div>
-              <span className="caption">{t.login.demoNote}</span>
-            </div>
-          ) : null}
 
           <div className="spread">
             <Link href="/" className="small muted">

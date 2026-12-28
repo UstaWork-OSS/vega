@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { StaffShell } from '@/components/StaffShell';
 import type {
   AdminTableDto,
@@ -16,6 +16,7 @@ import { readClientLocale, writeClientLocale } from '@/lib/i18n';
 import { qrToSvg } from '@/lib/qr';
 import { resolveStaffError } from '@/lib/staff-errors';
 import { vegaClient } from '@/lib/vega-client';
+import { TableVisitPanel } from './_components/TableVisitPanel';
 import { TentCardSheet } from './_components/TentCardSheet';
 import './tables.css';
 
@@ -47,6 +48,8 @@ export function TablesClient() {
   const [authLoading, setAuthLoading] = useState(true);
 
   const [tables, setTables] = useState<AdminTableDto[]>([]);
+  // Counts changes made here: a refresh asked for before one is out of date.
+  const changeCountRef = useRef(0);
   const [appUrl, setAppUrl] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -121,9 +124,12 @@ export function TablesClient() {
   useEffect(() => {
     if (!user) return;
     const interval = window.setInterval(() => {
+      const changeCount = changeCountRef.current;
       vegaClient
         .getTables()
-        .then((res) => setTables(res.tables))
+        .then((res) => {
+          if (changeCountRef.current === changeCount) setTables(res.tables);
+        })
         .catch(() => {
           // Keeps the last known status; the next round tries again.
         });
@@ -158,6 +164,11 @@ export function TablesClient() {
   const selectedQrSvg = selectedQrUrl ? qrToSvg(selectedQrUrl, 184) : '';
 
   const activeTables = tables.filter((tbl) => tbl.active);
+
+  function replaceTable(table: AdminTableDto) {
+    changeCountRef.current += 1;
+    setTables((prev) => prev.map((x) => (x.id === table.id ? table : x)));
+  }
 
   function openNewDrawer() {
     setEditingTable(null);
@@ -202,11 +213,12 @@ export function TablesClient() {
     try {
       if (editingTable) {
         const res = await vegaClient.updateTable(editingTable.id, payload);
-        setTables((prev) => prev.map((x) => (x.id === editingTable.id ? res.table : x)));
+        replaceTable(res.table);
         setSelectedId(res.table.id);
         setToast(tb.updated);
       } else {
         const res = await vegaClient.createTable(payload);
+        changeCountRef.current += 1;
         setTables((prev) => [...prev, res.table]);
         setSelectedId(res.table.id);
         setToast(tb.created);
@@ -224,6 +236,7 @@ export function TablesClient() {
     if (!window.confirm(tb.confirmDeleteTable)) return;
     try {
       await vegaClient.deleteTable(editingTable.id);
+      changeCountRef.current += 1;
       setTables((prev) => prev.filter((x) => x.id !== editingTable.id));
       if (selectedId === editingTable.id) {
         setSelectedId(null);
@@ -431,6 +444,14 @@ export function TablesClient() {
                 {locale === 'tr' ? selectedTable.labelTr : selectedTable.labelEn} ·{' '}
                 {tb.seatsUnit(selectedTable.seats)} · {tb.zones[selectedTable.zone]}
               </p>
+
+              <TableVisitPanel
+                key={selectedTable.id}
+                table={selectedTable}
+                locale={locale}
+                onTableChange={replaceTable}
+                onMessage={setToast}
+              />
 
               <div className="tables-qr-box">
                 <div dangerouslySetInnerHTML={{ __html: selectedQrSvg }} />

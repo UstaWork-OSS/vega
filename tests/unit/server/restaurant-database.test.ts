@@ -11,6 +11,7 @@ import {
   getAdminOverview,
   listItems,
   listTables,
+  openTableVisit,
   updateItem,
   updateTable,
 } from '@/lib/server/admin';
@@ -18,8 +19,9 @@ import { loginWithPassword } from '@/lib/server/auth';
 import { resolveWaiterCall, updateOrderStatus } from '@/lib/server/kds';
 import { getPublicMenu } from '@/lib/server/menu';
 import { createOrder, createWaiterCall } from '@/lib/server/orders';
-import { createKitchenAccount, createFirstOwner, demoAccountsAvailable, listStaff } from '@/lib/server/staff';
-import { isStaffSetupOpen, staffSetupCode } from '@/lib/server/staff-setup';
+import { createKitchenAccount, createFirstOwner, listStaff } from '@/lib/server/staff';
+import { isStaffSetupOpen } from '@/lib/server/staff-setup';
+import { redeemVisitCode } from '@/lib/server/visits';
 import { demoData } from '../../../scripts/demo-data.mjs';
 import { migrate } from '../../../scripts/migrate.mjs';
 
@@ -28,6 +30,7 @@ import { migrate } from '../../../scripts/migrate.mjs';
 const baseUrl = process.env.TEST_DATABASE_URL;
 const schema = `vega_test_${randomBytes(6).toString('hex')}`;
 const password = randomBytes(12).toString('hex');
+const operatorCode = randomBytes(16).toString('hex');
 
 describe.skipIf(!baseUrl)('against PostgreSQL', () => {
   let client: pg.Client;
@@ -39,6 +42,8 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
     url.searchParams.set('options', `-c search_path=${schema} -c TimeZone=UTC`);
     vi.stubEnv('DATABASE_URL', url.href);
     vi.stubEnv('APP_SECRET', randomBytes(32).toString('hex'));
+    vi.stubEnv('OWNER_SETUP_CODE', operatorCode);
+    for (const role of ['ADMIN', 'KITCHEN']) vi.stubEnv(`DEMO_${role}_PASSWORD`, '');
     vi.spyOn(console, 'info').mockImplementation(() => {});
     client = new pg.Client({ connectionString: url.href });
     await client.connect();
@@ -56,8 +61,7 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
 
   it('lets exactly one owner in, only with the setup code, then stays closed', async () => {
     expect(await isStaffSetupOpen()).toBe(true);
-    expect(await demoAccountsAvailable()).toBe(false);
-    const input = (email: string, setupCode = staffSetupCode()) => ({
+    const input = (email: string, setupCode = operatorCode) => ({
       setupCode,
       name: 'Owner',
       email,
@@ -144,7 +148,7 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
   it('seeds twice without changes and corrects only an untouched cauliflower', async () => {
     await demoData(client, {});
     await demoData(client, {});
-    expect(await demoAccountsAvailable()).toBe(true);
+    expect(await listStaff()).toHaveLength(2);
 
     const slug = 'crispy-cauliflower-harissa';
     const read = async () =>
@@ -171,10 +175,17 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
     return table;
   };
   const occupancyOf = async (code: string) => (await tableByCode(code)).occupancy;
-  const placeOrder = async (tableCode: string) => {
+  /** Staff open the table and a guest redeems the code. */
+  const enter = async (tableCode: string) => {
+    const { code } = await openTableVisit((await tableByCode(tableCode)).id, owner);
+    const redeemed = await redeemVisitCode({ tableCode, code });
+    if (!redeemed) throw new Error(`No grant for ${tableCode}`);
+    return redeemed.token;
+  };
+  const placeOrder = async (tableCode: string, token: string) => {
     const item = await client.query(`SELECT id FROM menu_items WHERE slug = 'truffle-parmesan-fries'`);
     const items = [{ menuItemId: item.rows[0].id, quantity: 1, modifierIds: [] }];
-    return (await createOrder({ tableCode, idempotencyKey: randomUUID(), items })).order;
+    return (await createOrder({ tableCode, idempotencyKey: randomUUID(), items }, token)).order;
   };
 
   it('stores zones and counts tables with a served order as occupied', async () => {
@@ -200,34 +211,36 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
   });
 
   it('keeps a table occupied until its bill is resolved', async () => {
-    const order = await placeOrder('T03');
+    const guest = await enter('T03');
+    const order = await placeOrder('T03', guest);
     expect(await occupancyOf('T03')).toBe('occupied');
 
     // Paying early does not end the visit while the kitchen still cooks.
-    const early = await createWaiterCall({ tableCode: 'T03', kind: 'bill' });
+    const early = await createWaiterCall({ tableCode: 'T03', kind: 'bill' }, guest);
     expect(await occupancyOf('T03')).toBe('bill_requested');
     await resolveWaiterCall(early.id, 'resolved', owner);
     expect(await occupancyOf('T03')).toBe('occupied');
 
     await updateOrderStatus(order.id, 'served', owner);
     expect(await occupancyOf('T03')).toBe('occupied');
-    const waiter = await createWaiterCall({ tableCode: 'T03', kind: 'waiter' });
+    const waiter = await createWaiterCall({ tableCode: 'T03', kind: 'waiter' }, guest);
     await resolveWaiterCall(waiter.id, 'resolved', owner);
     expect(await occupancyOf('T03')).toBe('occupied');
 
-    const bill = await createWaiterCall({ tableCode: 'T03', kind: 'bill' });
+    const bill = await createWaiterCall({ tableCode: 'T03', kind: 'bill' }, guest);
     await resolveWaiterCall(bill.id, 'acknowledged', owner);
     expect(await occupancyOf('T03')).toBe('bill_requested');
     await resolveWaiterCall(bill.id, 'resolved', owner);
     expect(await occupancyOf('T03')).toBe('available');
 
     // The next guests keep the table when the old call is resolved again.
-    const next = await placeOrder('T03');
+    const next = await placeOrder('T03', await enter('T03'));
     await updateOrderStatus(next.id, 'served', owner);
     await resolveWaiterCall(bill.id, 'resolved', owner);
     expect(await occupancyOf('T03')).toBe('occupied');
+    // The open visit keeps the table even when its only order is cancelled.
     await updateOrderStatus(next.id, 'cancelled', owner);
-    expect(await occupancyOf('T03')).toBe('available');
+    expect(await occupancyOf('T03')).toBe('occupied');
   });
 
   it('lets an admin correct the status by hand', async () => {
@@ -244,13 +257,14 @@ describe.skipIf(!baseUrl)('against PostgreSQL', () => {
     expect(await save('T01')).toBe('occupied');
     expect(await save('T01', 'bill_requested')).toBe('bill_requested');
     expect(await save('T01', 'available')).toBe('available');
-    await placeOrder('T01');
+    const guest = await enter('T01');
+    await placeOrder('T01', guest);
     expect(await occupancyOf('T01')).toBe('occupied');
 
     // An open bill call gives way to the admin's choice.
-    await createWaiterCall({ tableCode: 'T01', kind: 'bill' });
+    await createWaiterCall({ tableCode: 'T01', kind: 'bill' }, guest);
     expect(await save('T01', 'occupied')).toBe('occupied');
-    await createWaiterCall({ tableCode: 'T01', kind: 'bill' });
+    await createWaiterCall({ tableCode: 'T01', kind: 'bill' }, guest);
     expect(await save('T01', 'available')).toBe('available');
     expect((await getAdminOverview()).openCallCounts.bill).toBe(0);
 

@@ -1,21 +1,12 @@
-import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ErrorState } from '../../src/components/ErrorState';
 import { copy } from '../../src/lib/copy';
+import { noSeriousViolation, VIEWPORTS } from './support/accessibility';
 
-// The sizes UstaWork's product QA measures at: a phone and a desktop.
-const VIEWPORTS = [
-  { name: 'phone', width: 375, height: 812 },
-  { name: 'desktop', width: 1440, height: 900 },
-] as const;
-
-async function noSeriousViolation(page: Page) {
-  const result = await new AxeBuilder({ page }).analyze();
-  const serious = result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
-  expect(serious.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
-}
+// These pages need no data. The code dialog and the opened-table panel need a
+// table and a signed-in owner, so journey.spec.ts checks them.
 
 for (const viewport of VIEWPORTS) {
   test.describe(`accessibility on a ${viewport.name}`, () => {

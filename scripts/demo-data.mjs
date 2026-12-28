@@ -7,19 +7,9 @@
 // ON CONFLICT DO NOTHING (or check first) and never fail when there is
 // nothing to add. A live site never runs it.
 //
-// The starter has no product data yet, so it inserts nothing.
-//
 // client:   a connected pg client inside a transaction.
 // accounts: the demo accounts by role ({} without sign-in).
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-
-// Default preview credentials documented on the sign-in screen. Overridable by
-// the preview's account configuration or DEMO_*_PASSWORD values; never used on
-// a live site because this seed only runs for previews.
-const DEFAULT_DEMO_PASSWORDS = {
-  admin: 'vega-admin-2026',
-  kitchen: 'vega-kitchen-2026',
-};
+import { randomBytes, scryptSync } from 'node:crypto';
 
 function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
@@ -27,100 +17,43 @@ function hashPassword(password) {
   return `scrypt$${salt}$${derived}`;
 }
 
-function verifyPassword(password, storedHash) {
-  const parts = typeof storedHash === 'string' ? storedHash.split('$') : [];
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
-  try {
-    const derived = scryptSync(password, salt, 64);
-    const expected = Buffer.from(expectedHex, 'hex');
-    if (derived.length !== expected.length) return false;
-    return timingSafeEqual(derived, expected);
-  } catch {
-    return false;
+/**
+ * The sign-in of one demo role: the caller's account, else both values of
+ * DEMO_<ROLE>_EMAIL and DEMO_<ROLE>_PASSWORD. Null without a complete pair.
+ */
+function staffCredential(accounts, role) {
+  const given = Array.isArray(accounts?.[role]) ? accounts[role] : [];
+  const prefix = `DEMO_${role.toUpperCase()}`;
+  const fromEnv = {
+    email: process.env[`${prefix}_EMAIL`],
+    password: process.env[`${prefix}_PASSWORD`],
+  };
+  for (const account of [...given, fromEnv]) {
+    const email = typeof account?.email === 'string' ? account.email.trim().toLowerCase() : '';
+    const password = typeof account?.password === 'string' ? account.password : '';
+    if (email && password.trim()) return { email, password };
   }
-}
-
-function resolveStaffCredential(accounts, role, email) {
-  const list = Array.isArray(accounts?.[role]) ? accounts[role] : [];
-  const match = list.find(
-    (a) => a && typeof a === 'object' && typeof a.email === 'string' && a.email.toLowerCase() === email,
-  );
-  const entry = match ?? (list.length === 1 ? list[0] : undefined);
-  const password =
-    typeof entry?.password === 'string' && entry.password.length > 0
-      ? entry.password
-      : undefined;
-  const resolvedEmail =
-    match && typeof match.email === 'string' && match.email.trim()
-      ? match.email.trim().toLowerCase()
-      : typeof entry?.email === 'string' && entry.email.trim()
-        ? entry.email.trim().toLowerCase()
-        : email;
-  return { email: resolvedEmail, password };
+  return null;
 }
 
 export async function demoData(client, accounts) {
-  const adminCred = resolveStaffCredential(accounts, 'admin', 'admin@vega.local');
-  const kitchenCred = resolveStaffCredential(accounts, 'kitchen', 'kitchen@vega.local');
-
-  // Demo credentials come from the accounts passed by the caller, environment
-  // values, or the documented preview defaults so preview QA can sign in.
-  const adminPassword =
-    adminCred.password ?? process.env.DEMO_ADMIN_PASSWORD ?? DEFAULT_DEMO_PASSWORDS.admin;
-  const kitchenPassword =
-    kitchenCred.password ?? process.env.DEMO_KITCHEN_PASSWORD ?? DEFAULT_DEMO_PASSWORDS.kitchen;
-
-  const staff = [
-    {
-      email: adminCred.email,
-      name: 'Vega Manager',
-      role: 'admin',
-      password: adminPassword,
-      passwordHash: hashPassword(adminPassword),
-    },
-    {
-      email: kitchenCred.email,
-      name: 'Vega Kitchen',
-      role: 'kitchen',
-      password: kitchenPassword,
-      passwordHash: hashPassword(kitchenPassword),
-    },
+  const roles = [
+    { role: 'admin', name: 'Vega Manager' },
+    { role: 'kitchen', name: 'Vega Kitchen' },
   ];
 
-  for (const user of staff) {
-    const existing = await client.query(
-      `SELECT id, role, active, password_hash
-       FROM staff_users
-       WHERE LOWER(email) = LOWER($1)
-       LIMIT 1`,
-      [user.email],
+  // There is no built-in password: a role without explicit values is skipped.
+  // An account that exists is never changed, whatever its role or state.
+  for (const { role, name } of roles) {
+    const credential = staffCredential(accounts, role);
+    if (!credential) continue;
+    await client.query(
+      `INSERT INTO staff_users (email, name, role, password_hash, active)
+       SELECT $1::text, $2::text, $3::text, $4::text, TRUE
+       WHERE NOT EXISTS (SELECT 1 FROM staff_users WHERE LOWER(email) = $1::text)
+       ON CONFLICT (email) DO NOTHING`,
+      [credential.email, name, role, hashPassword(credential.password)],
     );
-
-    if (existing.rows.length === 0) {
-      await client.query(
-        `INSERT INTO staff_users (email, name, role, password_hash, active)
-         VALUES ($1, $2, $3, $4, TRUE)
-         ON CONFLICT (email) DO NOTHING`,
-        [user.email, user.name, user.role, user.passwordHash],
-      );
-      continue;
-    }
-
-    const row = existing.rows[0];
-    const passwordMatches = verifyPassword(user.password, row.password_hash);
-    if (!passwordMatches || row.role !== user.role || !row.active) {
-      await client.query(
-        `UPDATE staff_users
-         SET password_hash = $2,
-             role = $3,
-             active = TRUE,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [row.id, user.passwordHash, user.role],
-      );
-    }
   }
 
   const tables = [

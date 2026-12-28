@@ -7,13 +7,18 @@ import { getDict } from '@/lib/copy';
 import { readClientLocale, writeClientLocale } from '@/lib/i18n';
 import { OwnerSetupForm } from './_components/OwnerSetupForm';
 
+/**
+ * Closed once the restaurant has a staff account; unavailable while it has none
+ * and the operator has not supplied a setup code.
+ */
+export type SetupState = 'closed' | 'unavailable' | 'open';
+
 interface SignupClientProps {
   nextPath: string | null;
-  /** True only while the restaurant has no staff account at all. */
-  setupOpen: boolean;
+  setup: SetupState;
 }
 
-export function SignupClient({ nextPath, setupOpen }: SignupClientProps) {
+export function SignupClient({ nextPath, setup }: SignupClientProps) {
   const [locale, setLocale] = useState<Locale>('en');
 
   useEffect(() => {
@@ -65,12 +70,18 @@ export function SignupClient({ nextPath, setupOpen }: SignupClientProps) {
           </div>
 
           <div className="stack" style={{ '--gap': 'var(--space-2)' } as React.CSSProperties}>
-            <h1>{setupOpen ? t.signup.setupTitle : t.signup.title}</h1>
-            <p className="muted small">{setupOpen ? t.signup.setupSubtitle : t.signup.subtitle}</p>
+            <h1>{setup === 'closed' ? t.signup.title : t.signup.setupTitle}</h1>
+            <p className="muted small">{setup === 'closed' ? t.signup.subtitle : t.signup.setupSubtitle}</p>
           </div>
 
-          {setupOpen ? (
+          {setup === 'open' ? (
             <OwnerSetupForm locale={locale} />
+          ) : setup === 'unavailable' ? (
+            <div className="callout callout-warning" role="note">
+              <p className="small" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                <strong>{t.signup.setupUnavailableTitle}</strong> {t.signup.setupUnavailableBody}
+              </p>
+            </div>
           ) : (
             <>
               <div className="callout">
