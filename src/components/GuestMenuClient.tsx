@@ -1,8 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DishPhoto } from '@/components/DishPhoto';
+import { VisitCodeDialog } from '@/components/VisitCodeDialog';
 import type {
   DietaryTag,
   Locale,
@@ -10,6 +11,7 @@ import type {
   MenuResponse,
   OrderDto,
   OrderStatus,
+  VisitGrantDto,
   WaiterCallKind,
 } from '@/lib/contract';
 import {
@@ -20,14 +22,16 @@ import {
   type CartEntry,
 } from '@/lib/cart';
 import { getDict } from '@/lib/copy';
+import { isOrderAccessLost, isVisitRequired, resolveGuestError } from '@/lib/guest-errors';
 import { formatTry, readClientLocale, writeClientLocale } from '@/lib/i18n';
+import {
+  deleteLegacyOrderRefs,
+  readOrderRefs,
+  writeOrderRefs,
+  type TrackedOrderRef,
+} from '@/lib/order-refs';
 import { HERO_PHOTO_URL } from '@/lib/photos';
 import { ApiClientError, vegaClient } from '@/lib/vega-client';
-
-interface TrackedOrderRef {
-  id: number;
-  token: string;
-}
 
 interface GuestMenuClientProps {
   initialTableCode?: string;
@@ -41,10 +45,6 @@ const STALE_MENU_CODES = ['INVALID_MODIFIER', 'ITEM_NOT_FOUND', 'ITEM_UNAVAILABL
 
 function getCartStorageKey(tableCode: string | null) {
   return `vega_cart_${tableCode ?? 'preview'}`;
-}
-
-function getOrdersStorageKey(tableCode: string | null) {
-  return `vega_orders_${tableCode ?? 'preview'}`;
 }
 
 function generateIdempotencyKey(): string {
@@ -64,30 +64,6 @@ function buildOrderFingerprint(tableCode: string, notes: string, entries: CartEn
     )
     .sort();
   return JSON.stringify({ table: tableCode.toUpperCase(), notes: notes.trim(), lines });
-}
-
-type GuestCopy = ReturnType<typeof getDict>;
-
-function resolveGuestError(err: unknown, d: GuestCopy, fallback: string): string {
-  if (!(err instanceof ApiClientError)) return fallback;
-  if (err.status === 413) return d.payloadTooLarge;
-  if (err.status === 429 || err.code === 'RATE_LIMITED') return d.rateLimited;
-  if (err.code === 'IDEMPOTENCY_CONFLICT') return d.orderConflict;
-  if (err.code === 'TABLE_NOT_FOUND') return d.tableNotFound;
-  if (
-    err.code === 'INVALID_IDEMPOTENCY_KEY' ||
-    err.code === 'EMPTY_ORDER' ||
-    err.code === 'TOO_MANY_ITEMS' ||
-    err.code === 'INVALID_QUANTITY' ||
-    err.code === 'INVALID_MODIFIER' ||
-    err.code === 'INVALID_ORDER_ITEMS' ||
-    err.code === 'INVALID_TABLE_CODE' ||
-    err.code === 'ITEM_NOT_FOUND' ||
-    err.code === 'ITEM_UNAVAILABLE'
-  ) {
-    return d.orderInvalid;
-  }
-  return fallback;
 }
 
 export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
@@ -118,13 +94,34 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
   const [toast, setToast] = useState<string | null>(null);
   const [pendingCallKind, setPendingCallKind] = useState<WaiterCallKind | null>(null);
   const pendingIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  // Undefined until the server has answered: the write itself then decides.
+  const [visitGrant, setVisitGrant] = useState<VisitGrantDto | null | undefined>(undefined);
+  const [visitPrompt, setVisitPrompt] = useState<{ accessEnded: boolean } | null>(null);
+  const visitOpenerRef = useRef<HTMLElement | null>(null);
 
   const t = getDict(locale);
   const isTableMode = Boolean(tableCode && menu?.table);
 
   useEffect(() => {
     Promise.resolve().then(() => setLocale(readClientLocale()));
+    deleteLegacyOrderRefs();
   }, []);
+
+  useEffect(() => {
+    if (!tableCode) return;
+    let cancelled = false;
+    vegaClient
+      .getVisit(tableCode)
+      .then((res) => {
+        if (!cancelled) setVisitGrant(res.grant);
+      })
+      .catch(() => {
+        // Without an answer the server decides when the guest orders or calls.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tableCode]);
 
   useEffect(() => {
     // Keeps screen readers and Turkish capitals (i -> İ) right after a reload.
@@ -138,7 +135,8 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
   }, [toast]);
 
   useEffect(() => {
-    if (!activeDish && !cartOpen) return;
+    // The code dialog lies on top of the order and handles its own Escape.
+    if ((!activeDish && !cartOpen) || visitPrompt) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setActiveDish(null);
@@ -147,7 +145,7 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDish, cartOpen]);
+  }, [activeDish, cartOpen, visitPrompt]);
 
   useEffect(() => {
     let cancelled = false;
@@ -171,16 +169,7 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
           const current = getDict(readClientLocale());
           setToast(restored.dishesRemoved ? current.cartDishesRemoved : current.cartExtrasRemoved);
         }
-        try {
-          const rawOrders = window.localStorage.getItem(getOrdersStorageKey(tableCode));
-          if (rawOrders) {
-            setTrackedRefs(JSON.parse(rawOrders) as TrackedOrderRef[]);
-          } else {
-            setTrackedRefs([]);
-          }
-        } catch {
-          // Ignore storage errors
-        }
+        setTrackedRefs(readOrderRefs(tableCode));
       })
       .catch((err) => {
         if (!cancelled) {
@@ -213,16 +202,26 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
 
     let cancelled = false;
     async function pollOrders() {
-      const results = await Promise.all(
-        trackedRefs.map((ref) =>
-          vegaClient
-            .getOrder(ref.id, ref.token)
-            .then((r) => r.order)
-            .catch(() => null),
-        ),
+      const fetched = new Map<number, OrderDto>();
+      const lost = new Set<number>();
+      await Promise.all(
+        trackedRefs.map(async (ref) => {
+          try {
+            const res = await vegaClient.getOrder(ref.id, ref.token);
+            fetched.set(ref.id, res.order);
+          } catch (err) {
+            if (isOrderAccessLost(err)) lost.add(ref.id);
+          }
+        }),
       );
-      if (!cancelled) {
-        setTrackedOrders(results.filter((o): o is OrderDto => o !== null));
+      if (cancelled) return;
+      const kept = trackedRefs.filter((ref) => !lost.has(ref.id));
+      // After a passing failure the last known status stays in view.
+      setTrackedOrders((prev) =>
+        kept.flatMap((ref) => fetched.get(ref.id) ?? prev.find((order) => order.id === ref.id) ?? []),
+      );
+      if (lost.size > 0) {
+        setTrackedRefs(tableCode ? writeOrderRefs(tableCode, kept) : kept);
       }
     }
 
@@ -232,7 +231,7 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [trackedRefs]);
+  }, [trackedRefs, tableCode]);
 
   function handleLocaleChange(next: Locale) {
     setLocale(next);
@@ -288,14 +287,47 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
     );
   }
 
-  async function handleWaiterCall(kind: WaiterCallKind) {
+  function askForVisitCode(opener: HTMLElement, accessEnded: boolean) {
+    visitOpenerRef.current = opener;
+    setVisitPrompt({ accessEnded });
+  }
+
+  /** The server refused a write: the grant is gone, the order stays. */
+  function handleVisitEnded(opener: HTMLElement) {
+    const accessEnded = Boolean(visitGrant);
+    setVisitGrant(null);
+    askForVisitCode(opener, accessEnded);
+  }
+
+  const closeVisitDialog = useCallback(() => {
+    setVisitPrompt(null);
+    // Back to the button the guest came from; sending stays their decision.
+    visitOpenerRef.current?.focus();
+    visitOpenerRef.current = null;
+  }, []);
+
+  function handleVisitGranted(grant: VisitGrantDto) {
+    setVisitGrant(grant);
+    closeVisitDialog();
+    setToast(getDict(locale).visit.granted);
+  }
+
+  async function handleWaiterCall(kind: WaiterCallKind, opener: HTMLElement) {
     if (!tableCode || pendingCallKind) return;
+    if (visitGrant === null) {
+      askForVisitCode(opener, false);
+      return;
+    }
     setPendingCallKind(kind);
     try {
       await vegaClient.createWaiterCall({ tableCode, kind });
       const current = getDict(locale);
       setToast(kind === 'waiter' ? current.waiterSent : current.billSent);
     } catch (err) {
+      if (isVisitRequired(err)) {
+        handleVisitEnded(opener);
+        return;
+      }
       const current = getDict(locale);
       setToast(resolveGuestError(err, current, current.sendError));
     } finally {
@@ -303,8 +335,12 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
     }
   }
 
-  async function handleSubmitOrder() {
+  async function handleSubmitOrder(opener: HTMLElement) {
     if (!tableCode || cart.length === 0 || submittingOrder) return;
+    if (visitGrant === null) {
+      askForVisitCode(opener, false);
+      return;
+    }
     setSubmittingOrder(true);
     const fingerprint = buildOrderFingerprint(tableCode, orderNotes, cart);
     const pending = pendingIdempotencyRef.current;
@@ -322,19 +358,18 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
           modifierIds: c.modifierIds,
         })),
       });
-      const nextRefs = [{ id: res.order.id, token: res.trackingToken }, ...trackedRefs].slice(0, 10);
-      setTrackedRefs(nextRefs);
-      try {
-        window.localStorage.setItem(getOrdersStorageKey(tableCode), JSON.stringify(nextRefs));
-      } catch {
-        // Ignore storage errors
-      }
+      const newRef = { id: res.order.id, token: res.trackingToken };
+      setTrackedRefs(writeOrderRefs(tableCode, [newRef, ...trackedRefs.filter((ref) => ref.id !== newRef.id)]));
       pendingIdempotencyRef.current = null;
       setCart([]);
       setOrderNotes('');
       setCartOpen(false);
       setToast(t.orderSent(res.order.orderNumber));
     } catch (err) {
+      if (isVisitRequired(err)) {
+        handleVisitEnded(opener);
+        return;
+      }
       if (err instanceof ApiClientError && err.code === 'IDEMPOTENCY_CONFLICT') {
         pendingIdempotencyRef.current = null;
       }
@@ -395,7 +430,8 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
               <button
                 type="button"
                 aria-pressed={Boolean(tableCode)}
-                onClick={() => setTableCode(initialTableCode ?? 'T04')}
+                disabled={!initialTableCode}
+                onClick={() => setTableCode(initialTableCode ?? null)}
               >
                 {t.modeTable}
               </button>
@@ -432,7 +468,7 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
               id="menu-waiter-btn"
               className="pill-out"
               disabled={!isTableMode || pendingCallKind !== null}
-              onClick={() => handleWaiterCall('waiter')}
+              onClick={(e) => void handleWaiterCall('waiter', e.currentTarget)}
             >
               {t.callWaiter}
             </button>
@@ -440,7 +476,7 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
               type="button"
               className="pill-y"
               disabled={!isTableMode || pendingCallKind !== null}
-              onClick={() => handleWaiterCall('bill')}
+              onClick={(e) => void handleWaiterCall('bill', e.currentTarget)}
             >
               {t.requestBill}
             </button>
@@ -1025,13 +1061,23 @@ export function GuestMenuClient({ initialTableCode }: GuestMenuClientProps) {
                 type="button"
                 className="btn btn-primary btn-block"
                 disabled={cart.length === 0 || submittingOrder}
-                onClick={handleSubmitOrder}
+                onClick={(e) => void handleSubmitOrder(e.currentTarget)}
               >
                 {submittingOrder ? t.sendingOrder : t.placeOrder}
               </button>
             </div>
           </aside>
         </div>
+      ) : null}
+
+      {visitPrompt && tableCode ? (
+        <VisitCodeDialog
+          tableCode={tableCode}
+          locale={locale}
+          accessEnded={visitPrompt.accessEnded}
+          onGranted={handleVisitGranted}
+          onClose={closeVisitDialog}
+        />
       ) : null}
 
       <div className="toast-region" aria-live="polite">

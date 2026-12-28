@@ -269,6 +269,7 @@ table { border-collapse: collapse; width: 100%; }
 .segmented { display: inline-flex; gap: 2px; padding: 3px; background: var(--color-sunken); border-radius: var(--radius-pill); }
 .segmented button { appearance: none; border: 0; background: transparent; height: 30px; padding: 0 var(--space-4); border-radius: var(--radius-pill); color: var(--color-text-muted); font: 700 11px/1 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
 .segmented button[aria-pressed="true"], .segmented button[aria-selected="true"] { background: var(--color-text); color: var(--color-highlight); }
+.segmented button:disabled { opacity: 0.45; cursor: not-allowed; }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 1.5px solid var(--color-border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--color-text); font: 700 10.5px/1 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
 .chip[aria-pressed="true"] { background: var(--color-inverse); border-color: var(--color-inverse); color: var(--color-highlight); }
 

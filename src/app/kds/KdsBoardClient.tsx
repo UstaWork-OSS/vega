@@ -2,10 +2,9 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StaffShell } from '@/components/StaffShell';
 import type {
-  KdsBoardResponse,
   Locale,
   OrderDto,
   OrderStatus,
@@ -14,8 +13,20 @@ import type {
 } from '@/lib/contract';
 import { getDict } from '@/lib/copy';
 import { formatTry, readClientLocale, writeClientLocale } from '@/lib/i18n';
+import {
+  FIRST_PAGES,
+  loadBoardView,
+  mergeCall,
+  mergeOrder,
+  pagesAfter,
+  pagesBefore,
+  type BoardList,
+  type BoardPages,
+  type BoardView,
+} from '@/lib/kds-board';
 import { resolveStaffError } from '@/lib/staff-errors';
 import { ApiClientError, vegaClient } from '@/lib/vega-client';
+import { BoardPager } from './_components/BoardPager';
 import './kds.css';
 
 const BOARD_COLUMNS: OrderStatus[] = ['pending', 'preparing', 'ready', 'served'];
@@ -31,9 +42,17 @@ export function KdsBoardClient() {
   const router = useRouter();
   const [locale, setLocale] = useState<Locale>('en');
   const [user, setUser] = useState<StaffUserDto | null>(null);
-  const [board, setBoard] = useState<KdsBoardResponse | null>(null);
+  const [view, setView] = useState<BoardView | null>(null);
+  // The pages to load next: polling refreshes them, not always the first ones.
+  const pagesRef = useRef<BoardPages>(FIRST_PAGES);
+  // Requests are numbered: an answer up to the settled number is out of date.
+  const requestedRef = useRef(0);
+  const settledRef = useRef(0);
+  const [turningPage, setTurningPage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Kept apart from the load error, which the next refresh clears.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'active'>('all');
   const [busyOrderId, setBusyOrderId] = useState<number | null>(null);
   const [busyCallId, setBusyCallId] = useState<number | null>(null);
@@ -49,15 +68,21 @@ export function KdsBoardClient() {
   }, []);
 
   const loadBoard = useCallback(async () => {
+    requestedRef.current += 1;
+    const request = requestedRef.current;
     try {
-      const data = await vegaClient.getKdsBoard();
-      setBoard(data);
+      const next = await loadBoardView(pagesRef.current, (cursors) => vegaClient.getKdsBoard(cursors));
+      if (request <= settledRef.current) return;
+      settledRef.current = request;
+      pagesRef.current = next.pages;
+      setView(next);
       setError(null);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         router.replace('/login?next=/kds');
         return;
       }
+      if (request <= settledRef.current) return;
       const current = readClientLocale();
       setError(resolveStaffError(err, current, getDict(current).kds.loadError));
     } finally {
@@ -101,58 +126,79 @@ export function KdsBoardClient() {
     writeClientLocale(next);
   }
 
+  /** Shows a confirmed change at once; answers asked for before it are dropped. */
+  function applyChange(change: (prev: BoardView) => BoardView) {
+    settledRef.current = requestedRef.current;
+    setView((prev) => (prev ? change(prev) : prev));
+  }
+
+  async function showPages(pages: BoardPages) {
+    if (turningPage) return;
+    setTurningPage(true);
+    pagesRef.current = pages;
+    settledRef.current = requestedRef.current;
+    await loadBoard();
+    setTurningPage(false);
+  }
+
   async function handleAdvanceOrder(order: OrderDto) {
     const next = nextOrderStatus(order.status);
     if (!next || busyOrderId === order.id) return;
     setBusyOrderId(order.id);
+    setActionError(null);
     try {
       const res = await vegaClient.updateOrderStatus(order.id, { status: next });
-      setBoard((prev) =>
-        prev
-          ? {
-              ...prev,
-              orders: prev.orders.map((o) => (o.id === order.id ? res.order : o)),
-            }
-          : prev,
-      );
+      applyChange((prev) => mergeOrder(prev, res.order));
     } catch (err) {
-      setError(resolveStaffError(err, locale, getDict(locale).kds.statusError));
+      setActionError(resolveStaffError(err, locale, getDict(locale).kds.statusError));
     } finally {
       setBusyOrderId(null);
+      void loadBoard();
     }
   }
 
   async function handleCallAction(call: WaiterCallDto, status: 'acknowledged' | 'resolved') {
     if (busyCallId === call.id) return;
     setBusyCallId(call.id);
+    setActionError(null);
     try {
       const res = await vegaClient.resolveWaiterCall(call.id, { status });
-      setBoard((prev) =>
-        prev
-          ? {
-              ...prev,
-              waiterCalls: prev.waiterCalls.map((c) => (c.id === call.id ? res.call : c)),
-            }
-          : prev,
-      );
+      applyChange((prev) => mergeCall(prev, res.call));
     } catch (err) {
-      setError(resolveStaffError(err, locale, getDict(locale).kds.callError));
+      setActionError(resolveStaffError(err, locale, getDict(locale).kds.callError));
     } finally {
       setBusyCallId(null);
+      // Also after a failure: a call someone else resolved leaves the board.
+      void loadBoard();
     }
   }
 
   const t = getDict(locale);
   const k = t.kds;
 
-  const activeCalls = useMemo(() => {
-    if (!board) return [];
-    return board.waiterCalls.filter((c) => c.status !== 'resolved');
-  }, [board]);
+  const board = view?.board ?? null;
+  const activeCalls = board?.waiterCalls ?? [];
 
   const visibleColumns = useMemo(() => {
     return filter === 'active' ? BOARD_COLUMNS.filter((c) => c !== 'served') : BOARD_COLUMNS;
   }, [filter]);
+
+  function renderPager(list: BoardList, label: string) {
+    if (!view) return null;
+    const info = view.board.pages[list];
+    return (
+      <BoardPager
+        label={label}
+        locale={locale}
+        page={view.pages[list].length + 1}
+        total={info.total}
+        hasNext={info.nextCursor !== null}
+        busy={turningPage}
+        onPrevious={() => void showPages(pagesBefore(view, list))}
+        onNext={() => void showPages(pagesAfter(view, list))}
+      />
+    );
+  }
 
   if (!user) {
     return (
@@ -208,12 +254,21 @@ export function KdsBoardClient() {
             </div>
           ) : null}
 
-          <section aria-labelledby="kds-alerts-heading">
-            <div className="spread" style={{ marginBottom: 'var(--space-2)' }}>
+          {actionError ? (
+            <div className="callout callout-negative spread" role="alert">
+              <span>{actionError}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setActionError(null)}>
+                {t.close}
+              </button>
+            </div>
+          ) : null}
+
+          <section className="stack" aria-labelledby="kds-alerts-heading">
+            <div className="spread">
               <h2 className="kicker" id="kds-alerts-heading">
                 {k.alertsHeading}
               </h2>
-              <span className="mono small muted">{k.alertsActive(activeCalls.length)}</span>
+              <span className="mono small muted">{k.alertsActive(board?.pages.waiterCalls.total ?? 0)}</span>
             </div>
 
             {activeCalls.length === 0 ? (
@@ -259,25 +314,34 @@ export function KdsBoardClient() {
                 ))}
               </div>
             )}
+            {activeCalls.length > 0 ? renderPager('waiterCalls', k.calls) : null}
           </section>
 
-          <section aria-labelledby="kds-board-heading">
+          <section className="stack" aria-labelledby="kds-board-heading">
             <h2 className="visually-hidden" id="kds-board-heading">
               {k.title}
             </h2>
-            {loading && !board ? (
-              <p className="muted" role="status">
-                {k.loading}
-              </p>
+            {renderPager('orders', k.activeOrders)}
+            {!board ? (
+              loading ? (
+                <p className="muted" role="status">
+                  {k.loading}
+                </p>
+              ) : null
             ) : (
               <div className="kds-board">
                 {visibleColumns.map((colStatus) => {
-                  const colOrders = (board?.orders ?? []).filter((o) => o.status === colStatus);
+                  const isHistory = colStatus === 'served';
+                  const colOrders = isHistory
+                    ? board.recentOrders
+                    : board.orders.filter((o) => o.status === colStatus);
                   return (
                     <div key={colStatus} className="kds-col">
                       <div className="kds-col-head">
                         <h3 className="kds-col-title">{t.orderStatus[colStatus]}</h3>
-                        <span className="badge badge-neutral">{colOrders.length}</span>
+                        <span className="badge badge-neutral">
+                          {isHistory ? board.pages.recentOrders.total : colOrders.length}
+                        </span>
                       </div>
 
                       {colOrders.length === 0 ? (
@@ -349,7 +413,9 @@ export function KdsBoardClient() {
                                     {actionLabel}
                                   </button>
                                 ) : (
-                                  <span className="badge badge-positive">
+                                  <span
+                                    className={`badge ${order.status === 'cancelled' ? 'badge-negative' : 'badge-positive'}`}
+                                  >
                                     {t.orderStatus[order.status]}
                                   </span>
                                 )}
@@ -358,6 +424,7 @@ export function KdsBoardClient() {
                           );
                         })
                       )}
+                      {isHistory ? renderPager('recentOrders', k.history) : null}
                     </div>
                   );
                 })}

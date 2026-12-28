@@ -1,5 +1,6 @@
 import type {
   CreateOrderRequest,
+  CreateOrderResponse,
   CreateWaiterCallRequest,
   OrderDto,
   OrderItemDto,
@@ -8,7 +9,9 @@ import type {
   WaiterCallKind,
   WaiterCallStatus,
 } from '@/lib/contract';
+import type { PoolClient } from 'pg';
 import { db } from '@/lib/db';
+import { checkPublicRateLimit } from './http';
 import {
   computeOrderDigest,
   IdempotencyValidationError,
@@ -22,6 +25,7 @@ import {
   type PricedMenuItem,
   type PricedModifier,
 } from './pricing';
+import { findLiveGrant } from './visits';
 
 export class OrderServiceError extends Error {
   readonly status: number;
@@ -142,52 +146,83 @@ export async function fetchOrderWithItems(orderId: number): Promise<OrderDto | n
   return mapOrderRow(orderRow, itemsRes.rows.map(mapOrderItemRow));
 }
 
-type StoredOrderRow = OrderRow & { idempotency_digest: string };
+/**
+ * An order for a guest who holds its tracking token. The browser also needs a
+ * live grant for the visit the order belongs to, so a release ends the access.
+ */
+export async function fetchOrderForGuest(
+  orderId: number,
+  visitToken: string | null,
+): Promise<OrderDto | null> {
+  const order = await fetchOrderWithItems(orderId);
+  if (!order) return null;
+  const visitRes = await db().query<{ visit_id: number | null }>(
+    `SELECT visit_id FROM orders WHERE id = $1`,
+    [orderId],
+  );
+  const grant = await findLiveGrant(db(), visitToken);
+  if (!grant || grant.visitId !== visitRes.rows[0]?.visit_id) throw visitRequired();
+  return order;
+}
+
+const TABLE_RATE_WINDOW_MS = 10 * 60 * 1000;
+
+function visitRequired(): OrderServiceError {
+  return new OrderServiceError(403, 'A valid visit code for this table is required', 'VISIT_REQUIRED');
+}
+
+interface GuestTable {
+  id: number;
+  code: string;
+  label_en: string;
+  label_tr: string;
+}
+
+/**
+ * Finds the table a guest writes to and checks their grant for it. The share
+ * lock comes first: a release that happens at the same moment either waits for
+ * this transaction or is already seen by the grant check.
+ */
+async function lockTableForGuestInTx(
+  client: PoolClient,
+  tableCode: string,
+  visitToken: string | null,
+): Promise<{ table: GuestTable; visitId: number }> {
+  const tableRes = await client.query<GuestTable>(
+    `SELECT id, code, label_en, label_tr
+     FROM restaurant_tables
+     WHERE UPPER(code) = UPPER($1) AND active = TRUE
+     LIMIT 1
+     FOR SHARE`,
+    [tableCode],
+  );
+  const table = tableRes.rows[0];
+  if (!table) {
+    throw new OrderServiceError(404, 'Table not found or inactive', 'TABLE_NOT_FOUND');
+  }
+  const grant = await findLiveGrant(client, visitToken);
+  if (!grant || grant.tableId !== table.id) throw visitRequired();
+  return { table, visitId: grant.visitId };
+}
+
+type StoredOrderRow = OrderRow & { idempotency_digest: string; visit_id: number | null };
 
 function isPgUniqueViolation(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: string }).code === '23505';
 }
 
-async function fetchExistingOrderByKey(
-  key: string,
-  tableCode: string,
-  digest: string,
-): Promise<{ order: OrderDto; trackingToken: string } | null> {
-  const pool = db();
-  const res = await pool.query<StoredOrderRow>(
-    `SELECT id, order_number, table_code, table_label_en, table_label_tr,
-            status, total_kurus, notes, created_at, updated_at, idempotency_digest
-     FROM orders
-     WHERE idempotency_key = $1
-     LIMIT 1`,
-    [key],
-  );
-  const row = res.rows[0];
-  if (!row) return null;
-  if (row.table_code !== tableCode || row.idempotency_digest !== digest) {
-    throw new OrderServiceError(
-      409,
-      'Idempotency key was already used with different order details',
-      'IDEMPOTENCY_CONFLICT',
-    );
-  }
-  const itemsRes = await pool.query<OrderItemRow>(
-    `SELECT id, order_id, menu_item_id, name_en, name_tr, unit_price_kurus,
-            quantity, modifiers, line_total_kurus
-     FROM order_items
-     WHERE order_id = $1
-     ORDER BY id ASC`,
-    [row.id],
-  );
-  return {
-    order: mapOrderRow(row, itemsRes.rows.map(mapOrderItemRow)),
-    trackingToken: createOrderToken(row.id),
-  };
+interface PreparedOrder {
+  tableCode: string;
+  notes: string;
+  idempotencyKey: string;
+  rawItems: CreateOrderRequest['items'];
+  payloadDigest: string;
 }
 
 export async function createOrder(
   input: CreateOrderRequest,
-): Promise<{ order: OrderDto; trackingToken: string }> {
+  visitToken: string | null,
+): Promise<CreateOrderResponse> {
   const tableCode = typeof input.tableCode === 'string' ? input.tableCode.trim().toUpperCase() : '';
   const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 500) : '';
 
@@ -212,24 +247,47 @@ export async function createOrder(
     throw err;
   }
   const payloadDigest = computeOrderDigest(tableCode, notes, rawItems);
+  const prepared: PreparedOrder = { tableCode, notes, idempotencyKey, rawItems, payloadDigest };
 
+  try {
+    return await placeOrder(prepared, visitToken);
+  } catch (error) {
+    if (!isPgUniqueViolation(error)) throw error;
+    // The same order was stored meanwhile. A second pass finds it, and checks
+    // the grant again before it answers.
+    return placeOrder(prepared, visitToken);
+  }
+}
+
+async function placeOrder(
+  { tableCode, notes, idempotencyKey, rawItems, payloadDigest }: PreparedOrder,
+  visitToken: string | null,
+): Promise<CreateOrderResponse> {
   const client = await db().connect();
   try {
     await client.query('BEGIN');
+    const { table, visitId } = await lockTableForGuestInTx(client, tableCode, visitToken);
+    // Counted only for guests of the table, so nobody else can use it up.
+    if (!checkPublicRateLimit('orders-table', String(table.id), 60, TABLE_RATE_WINDOW_MS)) {
+      throw new OrderServiceError(
+        429,
+        'Too many order requests for this table. Please try again later.',
+        'RATE_LIMITED',
+      );
+    }
 
-    // Idempotency check: same key must match the same table and normalized payload
+    // Idempotency check: same key must match the same visit and normalized payload
     const existingRes = await client.query<StoredOrderRow>(
-      `SELECT id, order_number, table_code, table_label_en, table_label_tr,
-              status, total_kurus, notes, created_at, updated_at, idempotency_digest
+      `SELECT id, order_number, table_code, table_label_en, table_label_tr, status,
+              total_kurus, notes, created_at, updated_at, idempotency_digest, visit_id
        FROM orders
        WHERE idempotency_key = $1
        LIMIT 1`,
       [idempotencyKey],
     );
-    if (existingRes.rows[0]) {
-      const existingOrder = existingRes.rows[0];
-      if (existingOrder.table_code !== tableCode || existingOrder.idempotency_digest !== payloadDigest) {
-        await client.query('ROLLBACK');
+    const existingOrder = existingRes.rows[0];
+    if (existingOrder) {
+      if (existingOrder.visit_id !== visitId || existingOrder.idempotency_digest !== payloadDigest) {
         throw new OrderServiceError(
           409,
           'Idempotency key was already used with different order details',
@@ -249,26 +307,6 @@ export async function createOrder(
         order: mapOrderRow(existingOrder, existingItemsRes.rows.map(mapOrderItemRow)),
         trackingToken: createOrderToken(existingOrder.id),
       };
-    }
-
-    // The share lock and the order's own clock time place it clearly before or
-    // after a release of the table that happens at the same moment.
-    const tableRes = await client.query<{
-      id: number;
-      code: string;
-      label_en: string;
-      label_tr: string;
-    }>(
-      `SELECT id, code, label_en, label_tr
-       FROM restaurant_tables
-       WHERE UPPER(code) = UPPER($1) AND active = TRUE
-       LIMIT 1
-       FOR SHARE`,
-      [tableCode],
-    );
-    const table = tableRes.rows[0];
-    if (!table) {
-      throw new OrderServiceError(404, 'Table not found or inactive', 'TABLE_NOT_FOUND');
     }
 
     const itemIds = Array.from(
@@ -338,13 +376,14 @@ export async function createOrder(
     const tempNumber = `VG-TMP-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
     const insertOrderRes = await client.query<{ id: number }>(
       `INSERT INTO orders (
-        order_number, table_id, table_code, table_label_en, table_label_tr,
+        order_number, table_id, visit_id, table_code, table_label_en, table_label_tr,
         status, total_kurus, notes, idempotency_key, idempotency_digest, created_at
-      ) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, clock_timestamp())
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, clock_timestamp())
       RETURNING id`,
       [
         tempNumber,
         table.id,
+        visitId,
         table.code,
         table.label_en,
         table.label_tr,
@@ -396,23 +435,16 @@ export async function createOrder(
     };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
-    if (isPgUniqueViolation(error)) {
-      // Concurrent duplicate submission: return the already-stored order when it matches
-      const existing = await fetchExistingOrderByKey(idempotencyKey, tableCode, payloadDigest).catch(
-        (lookupError) => {
-          if (lookupError instanceof OrderServiceError) throw lookupError;
-          return null;
-        },
-      );
-      if (existing) return existing;
-    }
     throw error;
   } finally {
     client.release();
   }
 }
 
-export async function createWaiterCall(input: CreateWaiterCallRequest): Promise<WaiterCallDto> {
+export async function createWaiterCall(
+  input: CreateWaiterCallRequest,
+  visitToken: string | null,
+): Promise<WaiterCallDto> {
   const tableCode = typeof input.tableCode === 'string' ? input.tableCode.trim().toUpperCase() : '';
   const kind = input.kind;
   const note = typeof input.note === 'string' ? input.note.trim().slice(0, 300) : '';
@@ -424,30 +456,29 @@ export async function createWaiterCall(input: CreateWaiterCallRequest): Promise<
     throw new OrderServiceError(400, 'Kind must be waiter or bill', 'INVALID_WAITER_CALL_KIND');
   }
 
-  const pool = db();
-  const tableRes = await pool.query<{
-    id: number;
-    code: string;
-    label_en: string;
-    label_tr: string;
-  }>(
-    `SELECT id, code, label_en, label_tr
-     FROM restaurant_tables
-     WHERE UPPER(code) = UPPER($1) AND active = TRUE
-     LIMIT 1`,
-    [tableCode],
-  );
-  const table = tableRes.rows[0];
-  if (!table) {
-    throw new OrderServiceError(404, 'Table not found or inactive', 'TABLE_NOT_FOUND');
+  const client = await db().connect();
+  try {
+    await client.query('BEGIN');
+    const { table } = await lockTableForGuestInTx(client, tableCode, visitToken);
+    if (!checkPublicRateLimit('waiter-calls-table', String(table.id), 20, TABLE_RATE_WINDOW_MS)) {
+      throw new OrderServiceError(
+        429,
+        'Too many service requests for this table. Please try again later.',
+        'RATE_LIMITED',
+      );
+    }
+    const insertRes = await client.query<WaiterCallRow>(
+      `INSERT INTO waiter_calls (table_id, table_code, table_label_en, table_label_tr, kind, status, note)
+       VALUES ($1, $2, $3, $4, $5, 'open', $6)
+       RETURNING id, table_code, table_label_en, table_label_tr, kind, status, note, created_at, resolved_at`,
+      [table.id, table.code, table.label_en, table.label_tr, kind, note],
+    );
+    await client.query('COMMIT');
+    return mapWaiterCallRow(insertRes.rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
   }
-
-  const insertRes = await pool.query<WaiterCallRow>(
-    `INSERT INTO waiter_calls (table_id, table_code, table_label_en, table_label_tr, kind, status, note)
-     VALUES ($1, $2, $3, $4, $5, 'open', $6)
-     RETURNING id, table_code, table_label_en, table_label_tr, kind, status, note, created_at, resolved_at`,
-    [table.id, table.code, table.label_en, table.label_tr, kind, note],
-  );
-
-  return mapWaiterCallRow(insertRes.rows[0]);
 }

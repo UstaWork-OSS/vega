@@ -1,12 +1,13 @@
 import type {
   KdsBoardResponse,
+  KdsPageInfo,
   OrderDto,
   OrderItemDto,
   OrderStatus,
   StaffUserDto,
   WaiterCallDto,
-  WaiterCallStatus,
 } from '@/lib/contract';
+import type { PoolClient } from 'pg';
 import { db } from '@/lib/db';
 import { recordStaffAudit } from './audit';
 import { hasStaffRoleInTx, type TxClient } from './auth';
@@ -52,55 +53,135 @@ export function isValidOrderStatus(value: unknown): value is OrderStatus {
   return typeof value === 'string' && (VALID_ORDER_STATUSES as readonly string[]).includes(value);
 }
 
-export async function getKdsBoard(): Promise<KdsBoardResponse> {
-  const pool = db();
+const KDS_PAGE_SIZE = 50;
+const MAX_ID = 2_147_483_647;
 
-  const orderRes = await pool.query<OrderRow>(
-    `SELECT id, order_number, table_code, table_label_en, table_label_tr,
-            status, total_kurus, notes, created_at, updated_at
-     FROM orders
-     WHERE status IN ('pending', 'preparing', 'ready')
-        OR updated_at >= NOW() - INTERVAL '4 hours'
-     ORDER BY created_at ASC
-     LIMIT 200`,
+export interface KdsBoardCursors {
+  ordersAfter: number | null;
+  callsAfter: number | null;
+  recentAfter: number | null;
+}
+
+function parseCursor(raw: string | null): number | null {
+  if (raw === null) return null;
+  const id = /^[1-9]\d{0,9}$/.test(raw) ? Number(raw) : 0;
+  if (id < 1 || id > MAX_ID) {
+    throw new KdsServiceError(400, 'A cursor must be a positive integer', 'INVALID_CURSOR');
+  }
+  return id;
+}
+
+export function parseKdsCursors(params: URLSearchParams): KdsBoardCursors {
+  return {
+    ordersAfter: parseCursor(params.get('ordersAfter')),
+    callsAfter: parseCursor(params.get('callsAfter')),
+    recentAfter: parseCursor(params.get('recentAfter')),
+  };
+}
+
+interface KdsPage<Row> {
+  rows: Row[];
+  info: KdsPageInfo;
+}
+
+/**
+ * One page of a list by id, which never changes, so a row cannot move between
+ * pages. The table, columns and condition are fixed text, never input.
+ */
+async function readPage<Row extends { id: number }>(
+  client: PoolClient,
+  list: { table: string; columns: string; where: string; newestFirst: boolean },
+  after: number | null,
+): Promise<KdsPage<Row>> {
+  const [compare, direction] = list.newestFirst ? ['<', 'DESC'] : ['>', 'ASC'];
+  const res = await client.query<Row>(
+    `SELECT ${list.columns}
+     FROM ${list.table}
+     WHERE (${list.where}) AND ($1::int IS NULL OR id ${compare} $1::int)
+     ORDER BY id ${direction}
+     LIMIT $2`,
+    [after, KDS_PAGE_SIZE + 1],
   );
+  const count = await client.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM ${list.table} WHERE ${list.where}`,
+  );
+  const rows = res.rows.slice(0, KDS_PAGE_SIZE);
+  const hasMore = res.rows.length > KDS_PAGE_SIZE;
+  return {
+    rows,
+    info: { nextCursor: hasMore ? rows[rows.length - 1].id : null, total: count.rows[0].total },
+  };
+}
 
-  const orderIds = orderRes.rows.map((r) => r.id);
-  const itemsByOrder = new Map<number, OrderItemDto[]>();
+const ORDER_COLUMNS = `id, order_number, table_code, table_label_en, table_label_tr,
+  status, total_kurus, notes, created_at, updated_at`;
+const CALL_COLUMNS = `id, table_code, table_label_en, table_label_tr, kind, status, note,
+  created_at, resolved_at`;
 
-  if (orderIds.length > 0) {
-    const itemsRes = await pool.query<OrderItemRow>(
+export async function getKdsBoard(cursors: KdsBoardCursors): Promise<KdsBoardResponse> {
+  const client = await db().connect();
+  try {
+    // One snapshot for all lists: an order served meanwhile is still in one.
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const active = await readPage<OrderRow>(
+      client,
+      {
+        table: 'orders',
+        columns: ORDER_COLUMNS,
+        where: `status IN ('pending', 'preparing', 'ready')`,
+        newestFirst: false,
+      },
+      cursors.ordersAfter,
+    );
+    const recent = await readPage<OrderRow>(
+      client,
+      {
+        table: 'orders',
+        columns: ORDER_COLUMNS,
+        where: `status IN ('served', 'cancelled') AND updated_at >= NOW() - INTERVAL '4 hours'`,
+        newestFirst: true,
+      },
+      cursors.recentAfter,
+    );
+    const calls = await readPage<WaiterCallRow>(
+      client,
+      {
+        table: 'waiter_calls',
+        columns: CALL_COLUMNS,
+        where: `status IN ('open', 'acknowledged')`,
+        newestFirst: false,
+      },
+      cursors.callsAfter,
+    );
+    const itemsRes = await client.query<OrderItemRow>(
       `SELECT id, order_id, menu_item_id, name_en, name_tr, unit_price_kurus,
               quantity, modifiers, line_total_kurus
        FROM order_items
        WHERE order_id = ANY($1::int[])
        ORDER BY id ASC`,
-      [orderIds],
+      [[...active.rows, ...recent.rows].map((row) => row.id)],
     );
+    await client.query('COMMIT');
+
+    const itemsByOrder = new Map<number, OrderItemDto[]>();
     for (const row of itemsRes.rows) {
       const list = itemsByOrder.get(row.order_id) ?? [];
       list.push(mapOrderItemRow(row));
       itemsByOrder.set(row.order_id, list);
     }
+    const toOrder = (row: OrderRow) => mapOrderRow(row, itemsByOrder.get(row.id) ?? []);
+    return {
+      orders: active.rows.map(toOrder),
+      waiterCalls: calls.rows.map(mapWaiterCallRow),
+      recentOrders: recent.rows.map(toOrder),
+      pages: { orders: active.info, waiterCalls: calls.info, recentOrders: recent.info },
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
-
-  const orders: OrderDto[] = orderRes.rows.map((row) =>
-    mapOrderRow(row, itemsByOrder.get(row.id) ?? []),
-  );
-
-  const callsRes = await pool.query<WaiterCallRow>(
-    `SELECT id, table_code, table_label_en, table_label_tr, kind, status, note, created_at, resolved_at
-     FROM waiter_calls
-     WHERE status IN ('open', 'acknowledged')
-        OR created_at >= NOW() - INTERVAL '2 hours'
-     ORDER BY created_at DESC
-     LIMIT 100`,
-  );
-
-  return {
-    orders,
-    waiterCalls: callsRes.rows.map(mapWaiterCallRow),
-  };
 }
 
 export async function updateOrderStatus(
@@ -157,26 +238,35 @@ export async function resolveWaiterCall(
       return null;
     }
     await lockTableInTx(client, tableId);
-    const previous = await client.query<{ status: WaiterCallStatus }>(
-      `SELECT status FROM waiter_calls WHERE id = $1`,
+    // Every change of a call's status holds the table's lock, so this is current.
+    const current = await client.query<WaiterCallRow>(
+      `SELECT ${CALL_COLUMNS} FROM waiter_calls WHERE id = $1`,
       [callId],
     );
-    const res = await client.query<WaiterCallRow>(
-      `UPDATE waiter_calls
-       SET status = $1::text,
-           resolved_at = CASE WHEN $1::text = 'resolved' THEN NOW() ELSE resolved_at END
-       WHERE id = $2
-       RETURNING id, table_code, table_label_en, table_label_tr, kind, status, note, created_at, resolved_at`,
-      [status, callId],
-    );
-    const row = res.rows[0];
-    if (!row) {
+    const call = current.rows[0];
+    if (!call) {
       await client.query('ROLLBACK');
       return null;
     }
-    // Only the first resolve ends the visit: a repeated request must not free
+    // Resolved is final. A repeated resolve changes nothing, so it cannot free
     // the table under the next guests.
-    if (row.kind === 'bill' && status === 'resolved' && previous.rows[0]?.status !== 'resolved') {
+    if (call.status === 'resolved') {
+      await client.query('ROLLBACK');
+      if (status === 'acknowledged') {
+        throw new KdsServiceError(409, 'This call is already resolved', 'CALL_RESOLVED');
+      }
+      return mapWaiterCallRow(call);
+    }
+    const res = await client.query<WaiterCallRow>(
+      `UPDATE waiter_calls
+       SET status = $1::text,
+           resolved_at = CASE WHEN $1::text = 'resolved' THEN NOW() ELSE NULL END
+       WHERE id = $2
+       RETURNING ${CALL_COLUMNS}`,
+      [status, callId],
+    );
+    const row = res.rows[0];
+    if (row.kind === 'bill' && status === 'resolved') {
       await endVisitAfterBillInTx(client, tableId);
     }
     await recordStaffAudit(client, actor, 'update', 'waiter_call', row.id, `${row.table_code} ${row.kind}`, {

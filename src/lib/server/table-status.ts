@@ -1,5 +1,6 @@
 import type { TableOccupancy } from '@/lib/contract';
 import type { TxClient } from './auth';
+import { endVisitInTx } from './visits';
 
 const TABLE_OCCUPANCIES: readonly TableOccupancy[] = ['available', 'occupied', 'bill_requested'];
 
@@ -41,28 +42,51 @@ export async function lockTableInTx(client: TxClient, tableId: number): Promise<
   return res.rows.length > 0;
 }
 
-/**
- * Ends the visit once the bill is settled. While the kitchen still has an
- * order of this visit the guests are still there, so the table stays taken.
- * The caller holds the lock of lockTableInTx.
- */
-export async function endVisitAfterBillInTx(client: TxClient, tableId: number): Promise<void> {
+async function resolveBillCallsInTx(client: TxClient, tableId: number): Promise<void> {
   await client.query(
-    `UPDATE restaurant_tables AS t
-     SET manual_occupancy = NULL,
-         released_at = CASE
-           WHEN EXISTS (
-             ${VISIT_ORDERS_SQL} AND o.status IN ('pending', 'preparing', 'ready')
-           ) THEN t.released_at
-           ELSE clock_timestamp()
-         END
-     WHERE t.id = $1`,
+    `UPDATE waiter_calls
+     SET status = 'resolved', resolved_at = NOW()
+     WHERE table_id = $1 AND kind = 'bill' AND status IN ('open', 'acknowledged')`,
     [tableId],
   );
 }
 
 /**
- * Applies the status an admin chose. Choosing the status the table already has
+ * Frees the table: its visit ends with every code and grant, and a second bill
+ * call of the same party cannot end the visit of the next one.
+ */
+async function releaseTableInTx(client: TxClient, tableId: number): Promise<void> {
+  await resolveBillCallsInTx(client, tableId);
+  await client.query(
+    `UPDATE restaurant_tables
+     SET manual_occupancy = NULL, released_at = clock_timestamp()
+     WHERE id = $1`,
+    [tableId],
+  );
+  await endVisitInTx(client, tableId);
+}
+
+/**
+ * Ends the visit once the bill is settled. While the kitchen still has an
+ * order of this visit the guests are still there, so the visit goes on and the
+ * table stays taken. The caller holds the lock of lockTableInTx.
+ */
+export async function endVisitAfterBillInTx(client: TxClient, tableId: number): Promise<void> {
+  const kept = await client.query(
+    `UPDATE restaurant_tables AS t
+     SET manual_occupancy = 'occupied'
+     WHERE t.id = $1 AND EXISTS (
+       ${VISIT_ORDERS_SQL} AND o.status IN ('pending', 'preparing', 'ready')
+     )
+     RETURNING t.id`,
+    [tableId],
+  );
+  if (kept.rows.length === 0) await releaseTableInTx(client, tableId);
+}
+
+/**
+ * Applies the status an admin chose. 'available' always releases the table, so
+ * no grant outlives it. Otherwise choosing the status the table already has
  * changes nothing. A bill call that contradicts the choice is resolved, since
  * it would otherwise win. The caller holds the lock of lockTableInTx.
  */
@@ -71,29 +95,17 @@ export async function setTableOccupancyInTx(
   tableId: number,
   occupancy: TableOccupancy,
 ): Promise<void> {
+  if (occupancy === 'available') {
+    await releaseTableInTx(client, tableId);
+    return;
+  }
   const current = await client.query(
     `SELECT ${TABLE_OCCUPANCY_SQL} AS occupancy FROM restaurant_tables t WHERE t.id = $1`,
     [tableId],
   );
   if (current.rows[0]?.occupancy === occupancy) return;
 
-  if (occupancy !== 'bill_requested') {
-    await client.query(
-      `UPDATE waiter_calls
-       SET status = 'resolved', resolved_at = NOW()
-       WHERE table_id = $1 AND kind = 'bill' AND status IN ('open', 'acknowledged')`,
-      [tableId],
-    );
-  }
-  if (occupancy === 'available') {
-    await client.query(
-      `UPDATE restaurant_tables
-       SET manual_occupancy = NULL, released_at = clock_timestamp()
-       WHERE id = $1`,
-      [tableId],
-    );
-    return;
-  }
+  if (occupancy === 'occupied') await resolveBillCallsInTx(client, tableId);
   await client.query(`UPDATE restaurant_tables SET manual_occupancy = $2 WHERE id = $1`, [
     tableId,
     occupancy,

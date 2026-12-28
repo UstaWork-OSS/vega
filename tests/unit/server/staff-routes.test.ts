@@ -6,7 +6,7 @@ import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { POST as setupRoute } from '@/app/api/auth/setup/route';
 import { db } from '@/lib/db';
 import { DEFAULT_MAX_BODY_BYTES } from '@/lib/server/http';
-import { announceStaffSetup, staffSetupCode } from '@/lib/server/staff-setup';
+import { announceStaffSetup } from '@/lib/server/staff-setup';
 import { migrate } from '../../../scripts/migrate.mjs';
 
 // Runs against a real PostgreSQL when TEST_DATABASE_URL names one, in a schema
@@ -15,6 +15,8 @@ const baseUrl = process.env.TEST_DATABASE_URL;
 const schema = `vega_test_${randomBytes(6).toString('hex')}`;
 const password = randomBytes(12).toString('hex');
 const origin = 'https://vega.example';
+const operatorCode = randomBytes(16).toString('hex');
+const consoleMethods = ['log', 'info', 'warn', 'error', 'debug'] as const;
 
 function request(path: string, body?: unknown, headers: Record<string, string> = {}): Request {
   return new Request(`${origin}${path}`, {
@@ -33,6 +35,7 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
   const cook = { name: 'Cook', email: 'cook@vega.example', password, role: 'admin' };
   let client: pg.Client;
   let ownerCookie = '';
+  const logged: string[] = [];
 
   const setup = (body: unknown, headers?: Record<string, string>) =>
     setupRoute(request('/api/auth/setup', body, headers));
@@ -47,6 +50,12 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
     vi.stubEnv('DATABASE_URL', url.href);
     vi.stubEnv('APP_URL', origin);
     vi.stubEnv('APP_SECRET', randomBytes(32).toString('hex'));
+    vi.stubEnv('OWNER_SETUP_CODE', operatorCode);
+    for (const method of consoleMethods) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(String).join(' '));
+      });
+    }
     client = new pg.Client({ connectionString: url.href });
     await client.connect();
     await client.query(`CREATE SCHEMA ${schema}`);
@@ -61,15 +70,25 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
     vi.restoreAllMocks();
   });
 
-  it('writes the setup code to the server log while no staff exist', async () => {
-    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  it('logs the setup status at start without the code', async () => {
     await announceStaffSetup();
-    expect(info).toHaveBeenCalledTimes(1);
-    expect(String(info.mock.calls[0][0])).toContain(staffSetupCode());
+    await announceStaffSetup();
+    expect(logged).toEqual([expect.stringContaining('Owner setup is open')]);
+  });
+
+  it('refuses every setup while the operator supplied no usable code', async () => {
+    for (const unusable of ['', operatorCode.slice(0, 15)]) {
+      vi.stubEnv('OWNER_SETUP_CODE', unusable);
+      const response = await setup({ ...owner, setupCode: unusable });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: 'SETUP_UNAVAILABLE' });
+    }
+    vi.stubEnv('OWNER_SETUP_CODE', operatorCode);
+    expect((await client.query('SELECT id FROM staff_users')).rows).toHaveLength(0);
   });
 
   it('refuses a setup from another origin, an oversized one and a wrong code', async () => {
-    const setupCode = staffSetupCode();
+    const setupCode = operatorCode;
     expect((await setup({ ...owner, setupCode }, { origin: 'https://evil.example' })).status).toBe(403);
     expect((await setup({ ...owner, setupCode: 'x'.repeat(DEFAULT_MAX_BODY_BYTES) })).status).toBe(413);
     const wrong = await setup({ ...owner, setupCode: 'wrong' });
@@ -79,7 +98,7 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
   });
 
   it('signs the first owner in as admin, whatever role the body names', async () => {
-    const response = await setup({ ...owner, setupCode: staffSetupCode(), role: 'kitchen' });
+    const response = await setup({ ...owner, setupCode: operatorCode, role: 'kitchen' });
     expect(response.status).toBe(201);
     expect(await response.json()).toMatchObject({ user: { email: owner.email, role: 'admin' } });
     const cookie = response.headers.get('set-cookie') ?? '';
@@ -87,7 +106,7 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
     ownerCookie = sessionOf(response);
     expect((await listStaff(ownerCookie)).status).toBe(200);
 
-    const again = await setup({ ...owner, email: 'b@vega.example', setupCode: staffSetupCode() });
+    const again = await setup({ ...owner, email: 'b@vega.example', setupCode: operatorCode });
     expect(again.status).toBe(409);
     expect(await again.json()).toMatchObject({ code: 'SETUP_CLOSED' });
   });
@@ -120,5 +139,11 @@ describe.skipIf(!baseUrl)('staff account routes against PostgreSQL', () => {
     for (let i = 0; i < 10; i += 1) statuses.push((await setup({ setupCode: 'wrong' })).status);
     expect(statuses[0]).toBe(409);
     expect(statuses.at(-1)).toBe(429);
+  });
+
+  it('never wrote the setup code to any console output', () => {
+    const output = logged.join('\n').toLowerCase();
+    expect(output).not.toContain(operatorCode);
+    expect(output).not.toContain(operatorCode.slice(0, 15));
   });
 });

@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  checkLoginRateLimit,
+  checkLoginEmailLimit,
+  checkLoginIpLimit,
   hashPassword,
   hasRequiredRole,
-  resetLoginRateLimitsForTest,
   verifyPassword,
 } from '@/lib/server/auth';
 import { safeRedirectPath } from '@/lib/server/http';
+import { resetRateLimitsForTest } from '@/lib/server/rate-limit';
 
 describe('password hashing and verification', () => {
   it('hashes with scrypt and verifies matching passwords', () => {
@@ -34,15 +35,17 @@ describe('role guards', () => {
 });
 
 describe('login rate limiting', () => {
-  beforeEach(() => {
-    resetLoginRateLimitsForTest();
+  beforeEach(resetRateLimitsForTest);
+
+  it('blocks excessive attempts for the same email, however it is typed', () => {
+    for (let i = 0; i < 10; i++) expect(checkLoginEmailLimit('staff@vega.example')).toBe(true);
+    expect(checkLoginEmailLimit('STAFF@vega.example')).toBe(false);
+    expect(checkLoginEmailLimit('other@vega.example')).toBe(true);
   });
 
-  it('blocks excessive attempts for the same email', () => {
-    for (let i = 0; i < 10; i++) {
-      expect(checkLoginRateLimit(`10.0.0.${i}`, 'staff@vega.local')).toBe(true);
-    }
-    expect(checkLoginRateLimit('10.0.0.99', 'staff@vega.local')).toBe(false);
+  it('blocks excessive attempts from the same address', () => {
+    for (let i = 0; i < 30; i++) expect(checkLoginIpLimit('10.0.0.1')).toBe(true);
+    expect(checkLoginIpLimit('10.0.0.1')).toBe(false);
   });
 });
 

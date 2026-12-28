@@ -17,8 +17,9 @@ export type StaffRole = 'admin' | 'kitchen';
 export type TableZone = 'main_hall' | 'garden';
 
 // Derived on the server: an unresolved bill call wins, then what staff set by
-// hand. Otherwise a table is occupied from its first order that is not cancelled
-// until its bill call is resolved or staff set it to available.
+// hand. Opening a table for a visit sets it to occupied. Otherwise a table is
+// occupied from its first order that is not cancelled until its bill call is
+// resolved or staff set it to available.
 export type TableOccupancy = 'available' | 'occupied' | 'bill_requested';
 
 // The restaurant's day and hours are always those of this time zone
@@ -28,6 +29,23 @@ export interface ApiError {
   error: string;
   code?: string;
 }
+
+// Codes added for visits, setup and the kitchen board:
+// VISIT_REQUIRED 403: no live grant for this table and visit
+// INVALID_VISIT_CODE 403: wrong, expired or revoked code, or unknown table
+// TABLE_INACTIVE 409: an inactive table cannot be opened
+// CALL_RESOLVED 409: a resolved call cannot be acknowledged again
+// INVALID_CURSOR 400: a kitchen board cursor is not a positive integer
+// SETUP_UNAVAILABLE 503: the operator has not supplied a usable setup code
+// INVALID_EMAIL 400: also for a sign-in email over 254 characters
+export type SecurityErrorCode =
+  | 'VISIT_REQUIRED'
+  | 'INVALID_VISIT_CODE'
+  | 'TABLE_INACTIVE'
+  | 'CALL_RESOLVED'
+  | 'INVALID_CURSOR'
+  | 'SETUP_UNAVAILABLE'
+  | 'INVALID_EMAIL';
 
 export interface OkResponse {
   ok: true;
@@ -78,7 +96,7 @@ export interface MenuItemDto {
   modifiers: MenuModifierDto[];
 }
 
-// GET /api/menu?tableCode=...
+// GET /api/menu?tableCode=... Public: needs no visit grant.
 export interface MenuResponse {
   currency: 'TRY';
   taxInclusive: true;
@@ -87,13 +105,37 @@ export interface MenuResponse {
   items: MenuItemDto[];
 }
 
+// A guest's right to order and call at one table during its current visit. The
+// grant's token is only ever in the HttpOnly session cookie vega_visit.
+export interface VisitGrantDto {
+  tableCode: string;
+  expiresAt: string;
+}
+
+// POST /api/visits -> 201 VisitGrantResponse and the grant cookie, which
+// replaces an earlier one. Case, spaces and dashes in the code do not matter.
+export interface RedeemVisitCodeRequest {
+  tableCode: string;
+  code: string;
+}
+
+export interface VisitGrantResponse {
+  grant: VisitGrantDto;
+}
+
+// GET /api/visits?tableCode=... -> 200, with null when this browser has no live
+// grant for that table
+export interface VisitStatusResponse {
+  grant: VisitGrantDto | null;
+}
+
 export interface CreateOrderItemInput {
   menuItemId: number;
   quantity: number;
   modifierIds: number[];
 }
 
-// POST /api/orders
+// POST /api/orders. Needs a live visit grant for the table, retries included.
 export interface CreateOrderRequest {
   tableCode: string;
   notes?: string;
@@ -137,12 +179,15 @@ export interface CreateOrderResponse {
   trackingToken: string;
 }
 
-// GET /api/orders/[id]?token=...
+// GET /api/orders/[id] with the tracking token in the X-Order-Token header,
+// never in the URL. A guest also needs a live grant for the order's visit:
+// 401 UNAUTHORIZED for a bad token, 403 VISIT_REQUIRED without the grant.
+// A staff session needs neither.
 export interface OrderDetailResponse {
   order: OrderDto;
 }
 
-// POST /api/waiter-calls
+// POST /api/waiter-calls. Needs a live visit grant for the table.
 export interface CreateWaiterCallRequest {
   tableCode: string;
   kind: WaiterCallKind;
@@ -189,7 +234,8 @@ export const MAX_STAFF_PASSWORD_LENGTH = 200;
 
 // POST /api/auth/setup -> 201 AuthUserResponse with a session cookie.
 // Creates the first administrator, only while no staff account exists and only
-// with the setup code from the server log. The role is never read from the body.
+// with the setup code the operator supplied to the server. Without a supplied
+// code it answers 503 SETUP_UNAVAILABLE. The role is never read from the body.
 export interface StaffSetupRequest {
   setupCode: string;
   name: string;
@@ -218,10 +264,27 @@ export interface StaffMemberResponse {
   member: StaffMemberDto;
 }
 
-// GET /api/kds/orders
+// One page of a kitchen board list. nextCursor is the id to send for the next
+// page, or null on the last one; total counts the whole list.
+export interface KdsPageInfo {
+  nextCursor: number | null;
+  total: number;
+}
+
+// GET /api/kds/orders?ordersAfter=&callsAfter=&recentAfter=
+// Each parameter is optional and holds the nextCursor of its own list.
 export interface KdsBoardResponse {
+  // Active orders only (pending, preparing, ready), oldest first by id
   orders: OrderDto[];
+  // Unresolved calls only, oldest first by id
   waiterCalls: WaiterCallDto[];
+  // Orders served or cancelled in the last 4 hours, newest first by id
+  recentOrders: OrderDto[];
+  pages: {
+    orders: KdsPageInfo;
+    waiterCalls: KdsPageInfo;
+    recentOrders: KdsPageInfo;
+  };
 }
 
 // PATCH /api/kds/orders/[id]/status
@@ -233,7 +296,8 @@ export interface OrderResponse {
   order: OrderDto;
 }
 
-// PATCH /api/kds/waiter-calls/[id]
+// PATCH /api/kds/waiter-calls/[id]. Resolved is final: acknowledging a resolved
+// call answers 409 CALL_RESOLVED, resolving it again returns it unchanged.
 export interface ResolveWaiterCallRequest {
   status: 'acknowledged' | 'resolved';
 }
@@ -340,11 +404,23 @@ export interface UpsertTableRequest {
   // Without a zone a new table is in the main hall and an existing one stays
   zone?: TableZone;
   // Send it only when staff changed the status by hand: 'available' ends the
-  // visit. Without it the status stays what the orders and calls make it.
+  // visit and revokes its code and every guest grant at once. Without it the
+  // status stays what the orders and calls make it.
   occupancy?: TableOccupancy;
+  // Switching a table off also ends its visit
   active: boolean;
 }
 
 export interface TableResponse {
+  table: AdminTableDto;
+}
+
+// POST /api/admin/tables/[id]/visit -> 201, no request body, admin only.
+// Opens the table, or keeps its current visit, and issues a new short code that
+// replaces the previous one. Grants already given in this visit stay valid. The
+// code is only ever in this response.
+export interface OpenTableVisitResponse {
+  code: string;
+  expiresAt: string;
   table: AdminTableDto;
 }
